@@ -228,3 +228,37 @@
               (ok (not (position= pos before)) "position changed after do-move!")
               (monsoon::undo-move! pos move moving captured castling ep halfmove fullmove))
             (ok (position= pos before) "position restored after undo-move!")))))))
+
+(deftest test-magic-attack-equivalence
+  (testing "magic lookups match ray attacks over every relevant occupancy"
+    (let ((failures 0))
+      (flet ((check (masks slow lookup)
+               (dotimes (sq 64)
+                 (let ((mask (aref masks sq))
+                       (subset 0))
+                   (loop
+                     (unless (eql (funcall lookup sq subset)
+                                  (funcall slow sq subset))
+                       (incf failures))
+                     (let ((next (logand (- subset mask) mask)))
+                       (when (zerop next) (return))
+                       (setf subset next)))))))
+        (check monsoon::+rook-magic-masks+ #'monsoon::slow-rook-attacks
+               (lambda (sq occ) (monsoon::rook-attack-mask sq occ)))
+        (check monsoon::+bishop-magic-masks+ #'monsoon::slow-bishop-attacks
+               (lambda (sq occ) (monsoon::bishop-attack-mask sq occ))))
+      (ok (zerop failures))))
+  (testing "magic lookups match ray attacks over random full occupancies"
+    (let ((failures 0)
+          (x 88172645463325252))
+      (flet ((next-bb ()
+               (setf x (logand (+ (* x 6364136223846793005)
+                                  1442695040888963407)
+                               monsoon::+full-board+))))
+        (dotimes (i 256)
+          (let ((occ (next-bb)))
+            (dotimes (sq 64)
+              (unless (eql (monsoon::queen-attack-mask sq occ)
+                           (monsoon::ray-queen-attacks sq occ))
+                (incf failures))))))
+      (ok (zerop failures)))))
