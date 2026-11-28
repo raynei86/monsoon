@@ -12,7 +12,7 @@ src/
                        geometry, per-side parameters, packed move type
   position.lisp      — position struct, board mutation, make/unmake, position macros
   utils.lisp         — bitboard helpers (lsb, msb) and the do-bitboard macro
-  attacks.lisp       — attack tables, ray math, attacked squares, checks, pins
+attacks.lisp       — attack tables, ray math, magic bitboards, attacked squares, checks, pins
   movegen.lisp       — move generation, legality classification, perft
   fen.lisp           — FEN string parsing → position
   uci.lisp           — UCI protocol engine base class and I/O loop
@@ -73,7 +73,7 @@ Move generation is split into two stages: pseudo-legal generation followed by le
 
 **King and knight** moves are handled identically: a precomputed attack table (`+king-attacks+` and `+knight-attacks+`) is indexed by the piece's square, and the result is masked against friendly squares to exclude self-captures. The `generate-major-piece-moves` macro factors out this common pattern.
 
-**Sliding pieces** use precomputed ray tables. `+rays+` is an array of eight ray tables (one per compass direction), each mapping a square to the set of all squares reachable along that ray ignoring blockers. At move-generation time, `ray-attacks+` and `ray-attacks-` cut a ray at the first occupied square using `lsb` (for positive directions) or `msb` (for negative directions). The rook, bishop, and queen attack masks are assembled by ORing the appropriate rays together.
+**Sliding pieces** use magic bitboards. Each of `rook-attack-mask`, `bishop-attack-mask`, and `queen-attack-mask` expands to one relevant-occupancy mask, one 64-bit multiply by the square's Kannan magic, one right shift, and a single lookup into a dense per-square table (2^12 entries per rook square, 2^9 per bishop square). The tables are built at load time from the ray forms: `slow-rook-attacks` and `slow-bishop-attacks` attack every relevant-occupancy subset of every square, and each result is stored at the index its magic hash produces. The ray tables (`+rays+`, `ray-attacks+`, `ray-attacks-`) stay as the table builder and the reference implementation for the equivalence tests.
 
 The attack-mask forms (`rook-attack-mask`, `bishop-attack-mask`, `queen-attack-mask`) take `(square occupied)` as explicit arguments and splice them into the expansion; they have no anaphoric bindings. They are deliberately macros rather than functions: a function boundary forces an extra 64-bit representation conversion per slider call (measured — see `docs/performance-history.md`). Their arguments are spliced directly, so pass simple expressions; all current call sites pass variables.
 

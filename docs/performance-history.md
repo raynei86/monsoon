@@ -193,6 +193,47 @@ Both regressions above point at the same structural cost: every node builds a fr
 
 Expected effect: recovery of the ~3.4% reversal cost plus the remaining per-node allocation, to be measured with the same depth-6 A/B protocol once implemented. The `c150490` castling fix is independent of this refactor and landed separately in Phase 2 (measured below).
 
+## Phase 4: magic bitboards (measured 2026-11-28)
+
+Kannan-magic dense lookup tables replace the four-ray slider attack
+computation. The masks, magic multipliers, and shifts are Pradyumna
+Kannan's (proven collision-free, so the tables fill directly with no
+build-time search); table entries are produced at load time by the ray
+forms, which stay as the reference implementation for the equivalence
+tests. Dense slices are 2^12 entries per square for rooks (2 MB) and 2^9
+for bishops (256 KB).
+
+Measured on the current development machine (SBCL 2.6.10, fresh compile,
+full GC before each run, min of N; the baseline is HEAD `1b9c777`).
+Absolute times are not comparable with the historical timeline above;
+the paired deltas are the point, as in the original method.
+
+| Benchmark | Baseline (rays) | Magic bitboards | Change |
+|---|---|---|---|
+| startpos perft 4 (197,281) | 0.0160 s (12.33M n/s) | 0.0130 s (15.17M n/s) | +23.1% |
+| startpos perft 5 (4,865,609) | 0.3510 s (13.86M n/s) | 0.2900 s (16.78M n/s) | +21.0% |
+| startpos perft 6 (119,060,324) | 8.209 s (14.50M n/s) | 6.755 s (17.63M n/s) | +21.5% |
+| Kiwipete perft 4 (4,085,603) | 0.300 s (13.62M n/s) | 0.250 s (16.34M n/s) | +20.0% |
+| depth-5 allocation | 26.45 B/node | 21.70 B/node | -18% |
+| `generate-moves`, 100k calls | 415.7 B/call | 320.0 B/call | -23% |
+| `make-legality-context`, 300k calls | 127.9 B/call | 111.9 B/call | -12% |
+| `apply+undo`, 2M ops | 0 B/call | 0 B/call | unchanged |
+
+Paired A/B with both arms resident in one image set, runs interleaved:
+baseline 8.239 s vs magic 6.823 s at depth 6, a **+20.8%** speedup.
+
+The allocation drop is a side effect worth recording: the ray forms boxed
+intermediate ray bitboards (64-bit values at or above 2^60 that crossed
+expression boundaries at `(safety 1)`) as heap bignums; the magic lookup
+is one raw chain, mask, multiply, shift, `aref`, with no boxing, confirmed
+by disassembly and by a 0 B/call microbenchmark of the lookup.
+
+Correctness: the table build is exhaustive by construction (every
+relevant occupancy of every square), the test suite adds an exhaustive
+magic-vs-ray subset check plus a randomized full-occupancy sweep, and the
+perft gate is exact across the standard battery (startpos 1-6, Kiwipete
+1-4, positions 3-6).
+
 ## Cross-library reference: `queen.lisp`
 
 [queen.lisp](https://github.com/mishoo/queen.lisp) (Mihai Bazon, MIT) is an 0x88 mailbox chess library with legal move generation, FEN/SAN/PGN handling, a simple evaluation, and a depth-limited search. It is the closest CL comparison point for Monsoon's core. Both libraries were loaded into the same SBCL image on this machine and measured with the same protocol as the depth-6 checks: fresh position/game per run, full GC before each, wall-clock time. Queen's `perft` also accumulates capture/check/castle/promotion statistics at the leaves, but those are cheap flag tests.
