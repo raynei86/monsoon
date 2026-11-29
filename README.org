@@ -24,6 +24,6 @@ From a REPL:
 #+end_src
 
 * AI Statement
-This project was created with the assistance of AI. Most of the
-boilerplate and all the tests are written by AI. The code and design
-are by me.
+This project was created with heavy assistance from AI. Most of the
+code has been written by AI. I was responsible for orchestration and design.
+
