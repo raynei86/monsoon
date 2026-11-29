@@ -234,6 +234,66 @@ magic-vs-ray subset check plus a randomized full-occupancy sweep, and the
 perft gate is exact across the standard battery (startpos 1-6, Kiwipete
 1-4, positions 3-6).
 
+## Phase 5: streaming move generation (measured 2026-11-28)
+
+Per-node move lists are gone. The seven list-returning generators became
+per-piece emitters that append packed moves into a reusable per-ply
+`movegen-state` buffer (256 entries; 218 is the known maximum legal move
+count), and `do-pseudo-moves`/`do-legal-moves` drivers fill a state and
+iterate the filled slice, testing legality inline. The pin-line array and
+legality context are owned by the same state and reused rather than
+reallocated; `pinned-pieces-into` writes pin lines into the caller's
+array. `perft` recurses with an explicit ply index so each recursion
+level owns its buffer, and the list-returning `generate-moves` /
+`generate-legal-moves` remain as thin boundary wrappers over the same
+generators. This realizes the "planned resolution" above: no `nreverse`,
+no `nconc`, no `remove-if-not` copy, no per-node consing.
+
+Measured with the same protocol as Phase 4 (fresh image per arm, full GC
+before each timed run, min of N; the baseline is HEAD `3c65c2b`, the
+magic-bitboards state, compiled from a clean checkout of the archive
+while the streaming arm compiled from the working tree):
+
+| Benchmark | Phase 4 (magic bitboards) | Phase 5 (streaming) | Change |
+|---|---|---|---|
+| startpos perft 4 (197,281) | 0.0130 s (15.2M n/s) | 0.0090 s (21.9M n/s) | +44% |
+| startpos perft 5 (4,865,609) | 0.2960 s (16.4M n/s) | 0.2050 s (23.7M n/s) | +44% |
+| startpos perft 6 (119,060,324) | 6.690 s (17.8M n/s) | 5.151 s (23.1M n/s) | +29.9% |
+| depth-5 allocation | 21.70 B/node | 2.02 B/node | -91% |
+| legal move generation, 100k calls | 0.080 s, 431.7 B/call | 0.029 s, 47.8 B/call | 2.8x |
+
+Paired depth-6 A/B with both arms resident in separate images, runs
+interleaved (four per arm): magic 6.690/6.691/6.722/6.725 s vs streaming
+5.151/5.154/5.157/5.176 s, a **+29.9%** speedup, min per arm. Compounding
+the paired deltas, the two-phase campaign stands at 1.208 x 1.299 =
+**1.57x** over the pre-magic baseline. The shallower depths gain more
+because move generation is a larger share of each node there; at depth 6
+the leaf make/unmake path increasingly dominates.
+
+The allocation drop is structural, as planned: the ~35-move cons per
+internal node, the reversal and stitching passes, the legality-filter
+copy, and the per-node pin-line arrays are all gone. The remaining
+2.02 B/node is the pre-existing leaf make/unmake path plus the
+en-passant legality copy (`do-move` inside `move-legal-p`), which
+Phase 3a targets from the make side. A depth-6 run now allocates about
+240 MB in total versus about 2.6 GB at the Phase 4 state.
+
+Correctness: perft gate exact across the same battery (startpos 1-6,
+Kiwipete 1-5, the extended battery, and the castling probes), and the
+rove suite adds `test-streaming-driver-equivalence`, comparing the
+buffer drivers against the list API on seven positions (startpos,
+Kiwipete, the pin and promotion battery, an in-check position, a pinned
+pawn line, an en-passant position) plus pinned-pawn and en-passant
+checks through the driver. One pre-existing property surfaced while
+widening the gate: pseudo-legal generation emits captures of any enemy
+piece including the king, so a position with an en-prise king (canonical
+CPW position 3, whose black king is already attacked with white to
+move) reaches a kingless position and crashes the next legality pass.
+The committed Phase 4 code crashes identically on that position, so this
+is not a regression; the repo's battery uses the b4-rook variant.
+Handling en-prise kings would be a legality-domain change, out of scope
+here.
+
 ## Cross-library reference: `queen.lisp`
 
 [queen.lisp](https://github.com/mishoo/queen.lisp) (Mihai Bazon, MIT) is an 0x88 mailbox chess library with legal move generation, FEN/SAN/PGN handling, a simple evaluation, and a depth-limited search. It is the closest CL comparison point for Monsoon's core. Both libraries were loaded into the same SBCL image on this machine and measured with the same protocol as the depth-6 checks: fresh position/game per run, full GC before each, wall-clock time. Queen's `perft` also accumulates capture/check/castle/promotion statistics at the leaves, but those are cheap flag tests.
