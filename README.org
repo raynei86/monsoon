@@ -2,8 +2,8 @@
 
 My renewed attempt at writing a chess library.
 
-It's decently fast, with ~perft~ of depth 6 taking about 7 seconds to
-run on my laptop. That's about 30x faster than the 210 seconds I got
+It's decently fast, with ~perft~ of depth 6 taking about 5 seconds to
+run on my laptop. That's about 40x faster than the 210 seconds I got
 with [[https://github.com/niklasf/python-chess][python chess]], and almost on par with my [[https://github.com/raynei86/nimsoon][Nim chess library]].
 
 * Setup
