@@ -262,3 +262,39 @@
                            (monsoon::ray-queen-attacks sq occ))
                 (incf failures))))))
       (ok (zerop failures)))))
+
+(deftest test-streaming-driver-equivalence
+  (testing "buffer drivers produce the same moves as the list API"
+    (dolist (fen (list *starting-position-fen*
+                       "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1"
+                       "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1"
+                       "r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1"
+                       *check-fen*
+                       "4k3/8/8/8/8/6b1/5P2/4K3 w - - 0 1"
+                       "8/8/8/3pP3/8/8/8/4K2k w - d6 0 1"))
+      (let* ((pos (position-from-fen fen))
+             (streamed-pseudo '())
+             (streamed-legal '()))
+        (monsoon::do-pseudo-moves (move pos (monsoon::movegen-state 126))
+          (push move streamed-pseudo))
+        (monsoon::do-legal-moves (move pos (monsoon::movegen-state 126))
+          (push move streamed-legal))
+        (ok (equal (sort streamed-pseudo #'<)
+                   (sort (generate-moves pos) #'<)))
+        (ok (equal (sort streamed-legal #'<)
+                   (sort (generate-legal-moves pos) #'<))))))
+  (testing "a pinned pawn may only capture along its pin line"
+    (let* ((pos (position-from-fen "4k3/8/8/8/8/6b1/5P2/4K3 w - - 0 1"))
+           (pawn-moves (remove-if-not
+                        (lambda (move)
+                          (with-move (from to promotion flags) move
+                            (declare (ignore to promotion flags))
+                            (= from (sq :f2))))
+                        (generate-legal-moves pos))))
+      (ok (= 1 (length pawn-moves)))
+      (ok (find-move pawn-moves (sq :f2) (sq :g3)))))
+  (testing "en passant is generated and legal through the driver"
+    (let ((ep (find-move (generate-legal-moves
+                          (position-from-fen "8/8/8/3pP3/8/8/8/4K2k w - d6 0 1"))
+                         (sq :e5) (sq :d6))))
+      (ok ep))))

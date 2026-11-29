@@ -401,12 +401,13 @@ indexed by the magic hash of the relevant occupancy.")
      (:n :s) (:s :n) (:e :w) (:w :e)
      (:ne :sw) (:sw :ne) (:nw :se) (:se :nw)))
 
-(defun pinned-pieces (pos side)
-  "Return (values PINNED PIN-LINES). PINNED is a bitboard of SIDE's pieces
-   pinned to their king by an enemy slider. PIN-LINES is a 64-entry array
-   mapping each pinned piece to the line it is restricted to (NIL when no
-   piece is pinned)."
-  (declare (type position pos) (type color side))
+(defun pinned-pieces-into (pos side pin-lines)
+  "Return a bitboard of SIDE's pieces pinned to their king by an enemy
+slider, writing each pinned piece's restriction line into PIN-LINES, a
+64-entry bitboard array owned by the caller.  Entries are written only for
+squares whose returned bit is set, so stale array contents never matter."
+  (declare (type position pos) (type color side)
+           (type (simple-array bitboard (64)) pin-lines))
   (let* ((king-sq (lsb (aref (pos-boards pos) (colored-piece-index :king side))))
          (opp (opponent side))
          (occupied (pos-occupied-squares pos))
@@ -416,8 +417,7 @@ indexed by the magic hash of the relevant occupancy.")
          (opp-queens  (aref (pos-boards pos) (colored-piece-index :queen  opp)))
          (diag-sliders (logior opp-bishops opp-queens))
          (orth-sliders (logior opp-rooks   opp-queens))
-         (pinned 0)
-         (pin-lines nil))
+         (pinned 0))
     (dolist (dir '(:ne :nw :se :sw :n :e :s :w))
       (let* ((plus-p (or (eq dir :n) (eq dir :e) (eq dir :ne) (eq dir :nw)))
              (diagonal-p (or (eq dir :ne) (eq dir :nw) (eq dir :se) (eq dir :sw)))
@@ -433,11 +433,10 @@ indexed by the magic hash of the relevant occupancy.")
                 (when (and (logbitp near own)
                            (logbitp far sliders))
                   (setf pinned (logior pinned near-bit))
-                  (unless pin-lines
-                    (setf pin-lines (make-array 64 :element-type 'bitboard :initial-element 0)))
                   (setf (aref pin-lines near)
-                        (logior (ray dir king-sq) (ray (opposite-dir dir) king-sq))))))))))
-    (values pinned pin-lines)))
+                        (logior (ray dir king-sq)
+                                (ray (opposite-dir dir) king-sq))))))))))
+    pinned))
 
 ;;; Interface declarations for callers in other compilation units.
 ;;; Without these, returned bitboards lose their inferred type at FASL
@@ -453,4 +452,5 @@ indexed by the magic hash of the relevant occupancy.")
 
 (declaim (ftype (function (position color) t) king-in-check-p))
 
-(declaim (ftype (function (position color) (values bitboard t)) pinned-pieces))
+(declaim (ftype (function (position color (simple-array bitboard (64))) bitboard)
+                pinned-pieces-into))

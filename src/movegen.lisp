@@ -4,176 +4,11 @@
 
 (declaim (optimize (speed 3) (safety 1)))
 
-(defun emit-moves (from targets-bb &optional (flags 0))
-  "Return moves from FROM to each target in TARGETS-BB."
-  (declare (type square from)
-           (type bitboard targets-bb))
-  (let ((moves '()))
-    (do-bitboard (target targets-bb)
-      (push (make-move from target nil flags) moves))
-    (nreverse moves)))
-
-(defmacro generate-major-piece-moves (pieces-bb attack-expr friendly enemy)
-  "Generate pseudo-legal moves for pieces that are not pawns in pieces-bb.
-   ATTACK-EXPR is spliced with FROM bound to each piece square; pass e.g.
-   (rook-attack-mask from occupied)."
-  `(let ((moves '()))
-     (do-bitboard (from ,pieces-bb)
-       (let* ((attacks (logandc2 ,attack-expr ,friendly))
-              (captures (logand attacks ,enemy))
-              (quiets (logandc2 attacks ,enemy)))
-         (setf moves (nconc moves
-                            (emit-moves from captures +move-flag-capture+)
-                            (emit-moves from quiets)))))
-     moves))
-
-(defun generate-knight-moves (position)
-  "Generate pseudo-legal knight moves for the side to move."
-  (with-position (side occupied friendly enemy) position
-    (generate-major-piece-moves
-     (aref (pos-boards position) (colored-piece-index :knight side))
-     (aref +knight-attacks+ from)
-     friendly enemy)))
-
-(defun generate-king-moves (position)
-  "Generate pseudo-legal king moves for the side to move."
-  (with-position (side occupied friendly enemy) position
-    (generate-major-piece-moves
-     (aref (pos-boards position) (colored-piece-index :king side))
-     (aref +king-attacks+ from)
-     friendly enemy)))
-
-(defun generate-rook-moves (position)
-  "Generate pseudo-legal rook moves for the side to move."
-  (with-position (side occupied friendly enemy) position
-    (generate-major-piece-moves
-     (aref (pos-boards position) (colored-piece-index :rook side))
-     (rook-attack-mask from occupied)
-     friendly enemy)))
-
-(defun generate-bishop-moves (position)
-  "Generate pseudo-legal bishop moves for the side to move."
-  (with-position (side occupied friendly enemy) position
-    (generate-major-piece-moves
-     (aref (pos-boards position) (colored-piece-index :bishop side))
-     (bishop-attack-mask from occupied)
-     friendly enemy)))
-
-(defun generate-queen-moves (position)
-  "Generate pseudo-legal queen moves for the side to move."
-  (with-position (side occupied friendly enemy) position
-    (generate-major-piece-moves
-     (aref (pos-boards position) (colored-piece-index :queen side))
-     (queen-attack-mask from occupied)
-     friendly enemy)))
-
-;; Pawn move generation
-
-(defmacro emit-pawn-moves (targets shift &optional (flags 0))
-  "Emit moves for all targets, deriving the source square as (target - shift)."
-  `(let ((moves '()))
-     (do-bitboard (target ,targets)
-       (push (make-move (- target ,shift) target nil ,flags) moves))
-     (nreverse moves)))
-
-(defmacro emit-pawn-promos (targets shift &optional (flags 0))
-  "Emit all 4 promotion types as moves"
-  `(let ((moves '()))
-     (do-bitboard (target ,targets)
-       (dolist (promo '(:queen :rook :bishop :knight))
-         (push (make-move (- target ,shift) target promo ,flags) moves)))
-     (nreverse moves)))
-
-(declaim (inline shift-board))
-
-(defun shift-board (bb shift)
-  "Shift BB by SHIFT squares, discarding bits pushed off the board."
-  (declare (type bitboard bb) (type fixnum shift))
-  (logand (ash bb shift) +full-board+))
-
-(defun generate-pawn-moves (position)
-  "Generate pseudo-legal pawn moves for the side to move."
-  ;; Pawn moves use shifted masks for pushes and captures.
-  ;; push1/push2 are quiet advances; cap-e/cap-w are capture masks.
-  (with-position (side occupied friendly enemy) position
-    (let* ((params (side-params side))
-           (push-shift (side-push-shift params))
-           (cap-e-shift (side-cap-e-shift params))
-           (cap-w-shift (side-cap-w-shift params))
-           (start-rank (side-start-rank params))
-           (promo-rank (side-promo-rank params))
-           (pawns (aref (pos-boards position) (colored-piece-index :pawn side)))
-           (empty (logand (lognot occupied) +full-board+))
-
-           ;; Pushes
-           (push1 (logand (shift-board pawns push-shift) empty))
-           (push2 (logand (shift-board (logand (shift-board (logand pawns start-rank)
-                                                            push-shift)
-                                               empty)
-                                       push-shift)
-                          empty))
-
-           ;; Captures
-           (cap-e (logand (ash (logand pawns +not-file-h+) cap-e-shift) enemy))
-           (cap-w (logand (ash (logand pawns +not-file-a+) cap-w-shift) enemy))
-
-           ;; Split promotions from regular moves
-           (push1-promo (logand    push1 promo-rank))
-           (push1-quiet (logandc2  push1 promo-rank))
-           (cap-e-promo (logand    cap-e promo-rank))
-           (cap-e-quiet (logandc2  cap-e promo-rank))
-           (cap-w-promo (logand    cap-w promo-rank))
-           (cap-w-quiet (logandc2  cap-w promo-rank)))
-
-      (nconc
-       (emit-pawn-moves push1-quiet push-shift)
-       (emit-pawn-moves push2 (* 2 push-shift) +move-flag-double+)
-       (emit-pawn-moves cap-e-quiet cap-e-shift +move-flag-capture+)
-       (emit-pawn-moves cap-w-quiet cap-w-shift +move-flag-capture+)
-
-       (emit-pawn-promos push1-promo push-shift)
-       (emit-pawn-promos cap-e-promo cap-e-shift +move-flag-capture+)
-       (emit-pawn-promos cap-w-promo cap-w-shift +move-flag-capture+)
-
-       ;; En passant uses capture logic against the ep square.
-       (when (pos-ep-square position)
-         (let* ((ep-bb    (ash 1 (pos-ep-square position)))
-                (ep-cap-e (logand (ash (logand pawns +not-file-h+) cap-e-shift) ep-bb))
-                (ep-cap-w (logand (ash (logand pawns +not-file-a+) cap-w-shift) ep-bb))
-                (ep-flags (logior +move-flag-capture+ +move-flag-ep+)))
-           (nconc
-            (emit-pawn-moves ep-cap-e cap-e-shift ep-flags)
-            (emit-pawn-moves ep-cap-w cap-w-shift ep-flags))))))))
-
-(defun generate-castling-moves (position)
-  "Generate pseudo-legal castling moves for the side to move."
-  (with-position (side occupied friendly enemy) position
-    (let ((params (side-params side))
-          (rights (pos-castling position))
-          (moves '()))
-      (when (and (logtest rights (side-kingside-right params))
-                 (not (logtest occupied (side-kingside-empty params))))
-        (push (make-move (side-king-sq params) (side-kingside-sq params)
-                         nil +move-flag-kingside+)
-              moves))
-      (when (and (logtest rights (side-queenside-right params))
-                 (not (logtest occupied (side-queenside-empty params))))
-        (push (make-move (side-king-sq params) (side-queenside-sq params)
-                         nil +move-flag-queenside+)
-              moves))
-      moves)))
-
-;; Final stages, move legality and actually making the moves
-
-(defun generate-moves (position)
-  "Generate all pseudo-legal moves for the side to move."
-  (nconc (generate-pawn-moves   position)
-          (generate-knight-moves position)
-          (generate-bishop-moves position)
-          (generate-rook-moves   position)
-          (generate-queen-moves  position)
-          (generate-king-moves   position)
-          (generate-castling-moves position)))
+;;; Move generation appends packed moves into reusable per-ply buffers
+;;; (MOVEGEN-STATE) instead of allocating lists.  Perft and future searches
+;;; own one state per ply, so the hot path conses nothing per node; the
+;;; list-returning GENERATE-MOVES and GENERATE-LEGAL-MOVES stay as thin
+;;; boundary wrappers over the same generators.
 
 (defun checkers (pos color)
   "Return a bitboard of the squares of enemy pieces giving check to COLOR's king."
@@ -211,8 +46,8 @@
 (defstruct (legality-context (:constructor %make-legality-context)
                              (:conc-name legality-context-))
   "Precomputed invariants used to classify move legality without making the
-   move or scanning for checks on every candidate."
-  (side nil :type color)
+move or scanning for checks on every candidate."
+(side :white :type color)
   (king-sq 0 :type square)
   (in-check-p nil)
   (king-danger 0 :type bitboard)
@@ -222,7 +57,7 @@
 
 (defun evasion-mask (pos side)
   "Return the target squares a non-king move must reach to resolve a check on
-   SIDE. Returns +FULL-BOARD+ when SIDE is not in check and 0 for double check."
+SIDE. Returns +FULL-BOARD+ when SIDE is not in check and 0 for double check."
   (let* ((checkers-bb (checkers pos side))
          (n (logcount checkers-bb)))
     (cond
@@ -235,30 +70,255 @@
 
 (defun evasion-move-p (ctx move)
   "Return true if MOVE resolves the check recorded in context CTX.
-   Only called for non-king moves while the side to move is in check."
+Only called for non-king moves while the side to move is in check."
   (with-move (from to promotion flags) move
     (declare (ignore promotion flags))
     (and (logtest (ash 1 to) (legality-context-evasion-mask ctx))
          (or (not (logbitp from (legality-context-pinned ctx)))
              (logtest (ash 1 to) (aref (legality-context-pin-lines ctx) from))))))
 
-(defun make-legality-context (pos)
-  "Build the legality invariants for POS's side to move."
+;;; Reusable per-ply move-generation state.
+
+(defstruct (movegen-state (:constructor %make-movegen-state)
+                          (:conc-name mgs-))
+  "Per-ply scratch state for move generation: a move buffer, its fill index,
+and a legality context whose pin-line array is the state's own."
+  (buffer (make-array 256 :element-type 'move :initial-element 0)
+   :type (simple-array move (256)))
+  (fill 0 :type (integer 0 256))
+  (pin-lines (make-array 64 :element-type 'bitboard :initial-element 0)
+   :type (simple-array bitboard (64)))
+  (context (%make-legality-context)
+   :type legality-context))
+
+(defun make-movegen-state ()
+  "Build a MOVEGEN-STATE with the context's pin-line array wired to the
+state's own."
+  (let ((state (%make-movegen-state)))
+    (setf (legality-context-pin-lines (mgs-context state))
+          (mgs-pin-lines state))
+    state))
+
+(defparameter *movegen-states*
+  (make-array 128 :initial-element nil)
+  "Per-ply reusable MOVEGEN-STATEs, indexed by ply.  Index 127 is the
+scratch state used by the list-returning API wrappers; perft and search
+own plies 0 onward.  One state is about 1.7 KB.")
+
+(declaim (type simple-vector *movegen-states*))
+
+(declaim (inline movegen-state))
+
+(defun movegen-state (ply)
+  "The reusable move-generation state for PLY, created on first use."
+  (declare (type (integer 0 127) ply))
+  (or (aref *movegen-states* ply)
+      (setf (aref *movegen-states* ply) (make-movegen-state))))
+
+;;; Emitters: append packed moves to a state's buffer.
+
+(defmacro emit-moves (state from targets-bb &optional (flags 0))
+  "Append one move per set bit of TARGETS-BB to STATE's buffer, with origin
+FROM (spliced and evaluated per target; pass a simple expression)."
+  `(let ((buf (mgs-buffer ,state))
+         (fill (mgs-fill ,state)))
+     (declare (type (simple-array move (256)) buf)
+              (type (integer 0 256) fill))
+     (do-bitboard (target ,targets-bb)
+       (setf (aref buf fill) (make-move ,from target nil ,flags))
+       (incf fill))
+     (setf (mgs-fill ,state) fill)))
+
+(defmacro emit-pawn-moves (state targets shift &optional (flags 0))
+  "Append one move per set bit of TARGETS to STATE's buffer, deriving the
+source square as (target - SHIFT)."
+  `(let ((buf (mgs-buffer ,state))
+         (fill (mgs-fill ,state)))
+     (declare (type (simple-array move (256)) buf)
+              (type (integer 0 256) fill))
+     (do-bitboard (target ,targets)
+       (setf (aref buf fill) (make-move (- target ,shift) target nil ,flags))
+       (incf fill))
+     (setf (mgs-fill ,state) fill)))
+
+(defmacro emit-pawn-promos (state targets shift &optional (flags 0))
+  "Append all four promotion moves per set bit of TARGETS to STATE's buffer."
+  `(let ((buf (mgs-buffer ,state))
+         (fill (mgs-fill ,state)))
+     (declare (type (simple-array move (256)) buf)
+              (type (integer 0 256) fill))
+     (do-bitboard (target ,targets)
+       (let ((src (- target ,shift)))
+         (dolist (promo '(:queen :rook :bishop :knight))
+           (setf (aref buf fill) (make-move src target promo ,flags))
+           (incf fill))))
+     (setf (mgs-fill ,state) fill)))
+
+(defmacro emit-major-piece-moves (state pieces-bb attack-expr friendly enemy)
+  "Append pseudo-legal moves for the non-pawn pieces in PIECES-BB to STATE's
+buffer.  ATTACK-EXPR is spliced with FROM bound to each piece square; pass
+e.g. (rook-attack-mask from occupied)."
+  `(do-bitboard (from ,pieces-bb)
+     (let* ((attacks (logandc2 ,attack-expr ,friendly))
+            (captures (logand attacks ,enemy))
+            (quiets (logandc2 attacks ,enemy)))
+       (emit-moves ,state from captures +move-flag-capture+)
+       (emit-moves ,state from quiets 0))))
+
+(declaim (inline shift-board))
+
+(defun shift-board (bb shift)
+  "Shift BB by SHIFT squares, discarding bits pushed off the board."
+  (declare (type bitboard bb) (type fixnum shift))
+  (logand (ash bb shift) +full-board+))
+
+;;; Per-piece generators.
+
+(defun generate-knight-moves-into (position state)
+  "Append pseudo-legal knight moves for the side to move to STATE."
+  (with-position (side occupied friendly enemy) position
+    (emit-major-piece-moves state
+      (aref (pos-boards position) (colored-piece-index :knight side))
+      (aref +knight-attacks+ from)
+      friendly enemy)))
+
+(defun generate-king-moves-into (position state)
+  "Append pseudo-legal king moves for the side to move to STATE."
+  (with-position (side occupied friendly enemy) position
+    (emit-major-piece-moves state
+      (aref (pos-boards position) (colored-piece-index :king side))
+      (aref +king-attacks+ from)
+      friendly enemy)))
+
+(defun generate-rook-moves-into (position state)
+  "Append pseudo-legal rook moves for the side to move to STATE."
+  (with-position (side occupied friendly enemy) position
+    (emit-major-piece-moves state
+      (aref (pos-boards position) (colored-piece-index :rook side))
+      (rook-attack-mask from occupied)
+      friendly enemy)))
+
+(defun generate-bishop-moves-into (position state)
+  "Append pseudo-legal bishop moves for the side to move to STATE."
+  (with-position (side occupied friendly enemy) position
+    (emit-major-piece-moves state
+      (aref (pos-boards position) (colored-piece-index :bishop side))
+      (bishop-attack-mask from occupied)
+      friendly enemy)))
+
+(defun generate-queen-moves-into (position state)
+  "Append pseudo-legal queen moves for the side to move to STATE."
+  (with-position (side occupied friendly enemy) position
+    (emit-major-piece-moves state
+      (aref (pos-boards position) (colored-piece-index :queen side))
+      (queen-attack-mask from occupied)
+      friendly enemy)))
+
+(defun generate-pawn-moves-into (position state)
+  "Append pseudo-legal pawn moves for the side to move to STATE.
+Pawn moves use shifted masks for pushes and captures."
+  (with-position (side occupied friendly enemy) position
+    (let* ((params (side-params side))
+           (push-shift (side-push-shift params))
+           (cap-e-shift (side-cap-e-shift params))
+           (cap-w-shift (side-cap-w-shift params))
+           (start-rank (side-start-rank params))
+           (promo-rank (side-promo-rank params))
+           (pawns (aref (pos-boards position) (colored-piece-index :pawn side)))
+           (empty (logand (lognot occupied) +full-board+))
+
+           ;; Pushes
+           (push1 (logand (shift-board pawns push-shift) empty))
+           (push2 (logand (shift-board (logand (shift-board (logand pawns start-rank)
+                                                            push-shift)
+                                                   empty)
+                                      push-shift)
+                          empty))
+
+           ;; Captures
+           (cap-e (logand (ash (logand pawns +not-file-h+) cap-e-shift) enemy))
+           (cap-w (logand (ash (logand pawns +not-file-a+) cap-w-shift) enemy))
+
+           ;; Split promotions from regular moves
+           (push1-promo (logand    push1 promo-rank))
+           (push1-quiet (logandc2  push1 promo-rank))
+           (cap-e-promo (logand    cap-e promo-rank))
+           (cap-e-quiet (logandc2  cap-e promo-rank))
+           (cap-w-promo (logand    cap-w promo-rank))
+           (cap-w-quiet (logandc2  cap-w promo-rank)))
+      (emit-pawn-moves state push1-quiet push-shift)
+      (emit-pawn-moves state push2 (* 2 push-shift) +move-flag-double+)
+      (emit-pawn-moves state cap-e-quiet cap-e-shift +move-flag-capture+)
+      (emit-pawn-moves state cap-w-quiet cap-w-shift +move-flag-capture+)
+      (emit-pawn-promos state push1-promo push-shift)
+      (emit-pawn-promos state cap-e-promo cap-e-shift +move-flag-capture+)
+      (emit-pawn-promos state cap-w-promo cap-w-shift +move-flag-capture+)
+      ;; En passant uses capture logic against the ep square.
+      (when (pos-ep-square position)
+        (let* ((ep-bb    (ash 1 (pos-ep-square position)))
+               (ep-cap-e (logand (ash (logand pawns +not-file-h+) cap-e-shift) ep-bb))
+               (ep-cap-w (logand (ash (logand pawns +not-file-a+) cap-w-shift) ep-bb))
+               (ep-flags (logior +move-flag-capture+ +move-flag-ep+)))
+          (emit-pawn-moves state ep-cap-e cap-e-shift ep-flags)
+          (emit-pawn-moves state ep-cap-w cap-w-shift ep-flags))))))
+
+(defun generate-castling-moves-into (position state)
+  "Append pseudo-legal castling moves for the side to move to STATE."
+  (with-position (side occupied friendly enemy) position
+    (let ((params (side-params side))
+          (rights (pos-castling position)))
+      (when (and (logtest rights (side-kingside-right params))
+                 (not (logtest occupied (side-kingside-empty params))))
+        (emit-moves state (side-king-sq params)
+                    (ash 1 (side-kingside-sq params))
+                    +move-flag-kingside+))
+      (when (and (logtest rights (side-queenside-right params))
+                 (not (logtest occupied (side-queenside-empty params))))
+        (emit-moves state (side-king-sq params)
+                    (ash 1 (side-queenside-sq params))
+                    +move-flag-queenside+)))))
+
+(defun fill-moves (position state)
+  "Generate all pseudo-legal moves for the side to move in POSITION into
+STATE's buffer and return the number of moves generated."
+  (declare (type position position) (type movegen-state state))
+  (setf (mgs-fill state) 0)
+  (generate-pawn-moves-into position state)
+  (generate-knight-moves-into position state)
+  (generate-bishop-moves-into position state)
+  (generate-rook-moves-into position state)
+  (generate-queen-moves-into position state)
+  (generate-king-moves-into position state)
+  (generate-castling-moves-into position state)
+  (mgs-fill state))
+
+;;; Legality classification.
+
+(defun legality-context-fill (ctx pos)
+  "Fill the legality context CTX with the invariants for POS's side to move.
+Pin lines are written into CTX's PIN-LINES array only where pins exist."
+  (declare (type legality-context ctx) (type position pos))
   (let* ((side (pos-side-to-move pos))
          (king-bb (aref (pos-boards pos) (colored-piece-index :king side)))
          (king-sq (lsb king-bb))
          (king-danger (attacked-by-kingless pos side))
          (in-check-p (logbitp king-sq king-danger)))
-    (multiple-value-bind (pinned pin-lines)
-        (pinned-pieces pos side)
-      (%make-legality-context
-       :side side
-       :king-sq king-sq
-       :in-check-p in-check-p
-       :king-danger king-danger
-       :pinned pinned
-       :pin-lines pin-lines
-       :evasion-mask (if in-check-p (evasion-mask pos side) +full-board+)))))
+    (setf (legality-context-side ctx) side
+          (legality-context-king-sq ctx) king-sq
+          (legality-context-in-check-p ctx) in-check-p
+          (legality-context-king-danger ctx) king-danger
+          (legality-context-pinned ctx)
+          (pinned-pieces-into pos side (legality-context-pin-lines ctx))
+          (legality-context-evasion-mask ctx)
+          (if in-check-p (evasion-mask pos side) +full-board+)))
+  ctx)
+
+(defun make-legality-context (pos)
+  "Build a freshly allocated legality context for POS's side to move."
+  (legality-context-fill
+    (%make-legality-context
+      :pin-lines (make-array 64 :element-type 'bitboard :initial-element 0))
+    pos))
 
 (defun move-legal-p (ctx pos move)
   "Return true if MOVE is legal in POS, using the precomputed context CTX."
@@ -275,7 +335,7 @@
                               (if (logtest flags +move-flag-kingside+)
                                   (side-kingside-safe params)
                                   (side-queenside-safe params)))))))
-        ;; King moves: destination must not be attacked. Enemy attacks were
+        ;; King moves: destination must not be attacked.  Enemy attacks were
         ;; computed with our king removed, so retreats onto a vacated line
         ;; (which the moving king would otherwise block) are caught.
         ((= from king-sq)
@@ -296,23 +356,70 @@
   "Return true if MOVE is legal in POS."
   (move-legal-p (make-legality-context pos) pos move))
 
+;;; Drivers: fill a state, then iterate its buffer.
+
+(defmacro do-pseudo-moves ((move position state) &body body)
+  "Fill STATE with the pseudo-legal moves of POSITION, then run BODY once
+per move with MOVE bound to each.  Nesting requires a different state
+(a different ply index)."
+  (let ((pos (gensym "POS-"))
+        (st (gensym "STATE-"))
+        (n (gensym "N-"))
+        (i (gensym "I-")))
+    `(let* ((,pos ,position)
+            (,st ,state)
+            (,n (fill-moves ,pos ,st)))
+       (loop for ,i below (the (integer 0 256) ,n)
+             for ,move = (aref (mgs-buffer ,st) ,i)
+             do (progn ,@body)))))
+
+(defmacro do-legal-moves ((move position state) &body body)
+  "Fill STATE with the pseudo-legal moves of POSITION, fill STATE's legality
+context, then run BODY once per LEGAL move with MOVE bound to each."
+  (let ((pos (gensym "POS-"))
+        (st (gensym "STATE-"))
+        (ctx (gensym "CTX-"))
+        (n (gensym "N-"))
+        (i (gensym "I-")))
+    `(let* ((,pos ,position)
+            (,st ,state)
+            (,ctx (legality-context-fill (mgs-context ,st) ,pos))
+            (,n (fill-moves ,pos ,st)))
+       (declare (type legality-context ,ctx))
+       (loop for ,i below (the (integer 0 256) ,n)
+             for ,move = (aref (mgs-buffer ,st) ,i)
+             when (move-legal-p ,ctx ,pos ,move)
+               do (progn ,@body)))))
+
+;;; Public list API, as thin boundary wrappers over the drivers.
+
+(defun generate-moves (position)
+  "Generate all pseudo-legal moves for the side to move."
+  (let ((moves '()))
+    (do-pseudo-moves (move position (movegen-state 127))
+      (push move moves))
+    (nreverse moves)))
+
 (defun generate-legal-moves (pos)
   "Generate the legal moves for the side to move in POS."
-  (let ((ctx (make-legality-context pos)))
-    (remove-if-not (lambda (move) (move-legal-p ctx pos move))
-                   (generate-moves pos))))
+  (let ((moves '()))
+    (do-legal-moves (move pos (movegen-state 127))
+      (push move moves))
+    (nreverse moves)))
 
-(defun perft (pos depth)
-  "Count leaf nodes by enumerating legal moves to DEPTH."
+(defun perft (pos depth &optional (ply 0))
+  "Count leaf nodes by enumerating legal moves to DEPTH.
+Uses the per-ply move-generation state at index PLY, so nothing is
+consed per node."
   (declare (type (and fixnum (integer 0 *)) depth)
+           (type (integer 0 127) ply)
            (values fixnum))
   (if (zerop depth)
       1
-      (let ((ctx (make-legality-context pos))
-            (total 0))
+      (let ((total 0))
         (declare (type fixnum total))
-        (dolist (move (generate-moves pos) (the fixnum total))
-          (when (move-legal-p ctx pos move)
-            (with-move-applied (pos move)
-              (incf (the fixnum total)
-                    (the fixnum (perft pos (1- depth))))))))))
+        (do-legal-moves (move pos (movegen-state ply))
+          (with-move-applied (pos move)
+            (incf (the fixnum total)
+                  (the fixnum (perft pos (1- depth) (1+ ply))))))
+        (the fixnum total))))
