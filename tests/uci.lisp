@@ -1,0 +1,361 @@
+;;;; UCI protocol test gates
+;;
+;; Stream-scripted rove tests locking the current behavior of the UCI
+;; scaffold in src/uci.lisp before any restructuring: handshake, command
+;; dispatch, position handling, go parameter parsing, bestmove formatting
+;; and the I/O loop. Run with (asdf:test-system :monsoon).
+
+(defpackage monsoon/tests/uci
+  (:use :cl
+        :monsoon
+        :rove)
+  (:shadow cl:position))
+
+(in-package :monsoon/tests/uci)
+
+(defparameter *startpos-fen*
+  "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1")
+
+(defparameter *promotion-fen*
+  "2k5/4P3/8/8/8/8/8/4K3 w - - 0 1")
+
+(defparameter *castle-fen*
+  "r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1")
+
+(defparameter *kiwipete-fen*
+  "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1")
+
+(defun handle-line (engine line)
+  "Run LINE through UCI-HANDLE-LINE against a string stream.
+Return the captured output and the dispatch result."
+  (let ((result nil))
+    (values (with-output-to-string (out)
+              (setf result (uci-handle-line engine line :output out)))
+            result)))
+
+(defun has-line (line output)
+  "True if OUTPUT contains LINE as a complete newline-terminated line."
+  (and (search (concatenate 'string line (string #\newline))
+               output
+               :test #'char=)
+       t))
+
+(defun find-legal-move (position from-square to-square &key promotion)
+  "Return the first legal move in POSITION from FROM-SQUARE to TO-SQUARE,
+optionally restricted to a PROMOTION piece."
+  (find-if (lambda (move)
+             (with-move (from to move-promotion flags) move
+               (declare (ignore flags))
+               (and (= from from-square)
+                    (= to to-square)
+                    (or (null promotion)
+                        (eql move-promotion promotion)))))
+           (generate-legal-moves position)))
+
+(defmacro signals-error (&body body)
+  "True if BODY signals any error."
+  `(handler-case (progn ,@body nil)
+     (error () t)))
+
+(defclass stub-engine (uci-engine)
+  ((response :initarg :response
+             :initform '("e2e4" . "e7e5")
+             :reader stub-response)
+   (last-params :initform nil
+                :accessor stub-last-params)
+   (go-count :initform 0
+             :accessor stub-go-count))
+  (:documentation "A search stub in the current subclass-and-override style.
+RESPONSE is a cons of best move to ponder move; either may be a move
+object, a UCI move string, or NIL."))
+
+(defmethod uci-go ((engine stub-engine) parameters)
+  (setf (stub-last-params engine) parameters)
+  (incf (stub-go-count engine))
+  (values (car (stub-response engine)) (cdr (stub-response engine))))
+
+(defclass recorder-engine (uci-engine)
+  ((events :initform '()
+           :accessor recorder-events))
+  (:documentation "Records lifecycle hook calls so dispatch tests can
+observe them."))
+
+(defmethod uci-new-game ((engine recorder-engine))
+  (push :new-game (recorder-events engine)))
+
+(defmethod uci-position-updated ((engine recorder-engine) position)
+  (push (list :position position) (recorder-events engine)))
+
+(defmethod uci-quit ((engine recorder-engine))
+  (push :quit (recorder-events engine)))
+
+(defclass option-engine (uci-engine)
+  ()
+  (:documentation "Advertises options the way the current scaffold
+prescribes."))
+
+(defmethod uci-engine-options ((engine option-engine))
+  (list (make-uci-option "Hash" :spin :default 1 :min 1 :max 128)
+        (make-uci-option "Clear Hash" :button)))
+
+(deftest test-uci-handshake
+  (testing "uci identifies the engine and acknowledges uci mode"
+    (multiple-value-bind (output result)
+        (handle-line (make-instance 'uci-engine) "uci")
+      (declare (ignore result))
+      (ok (has-line "id name Monsoon" output))
+      (ok (has-line "id author Unknown" output))
+      (ok (has-line "uciok" output))))
+  (testing "declared options are sent before uciok"
+    (multiple-value-bind (output result)
+        (handle-line (make-instance 'option-engine) "uci")
+      (declare (ignore result))
+      (ok (has-line "option name Hash type spin default 1 min 1 max 128" output))
+      (ok (has-line "option name Clear Hash type button" output))
+      (ok (has-line "uciok" output)))))
+
+(deftest test-uci-option-line
+  (testing "option lines match the five spec option types"
+    (ok (string= "option name Nullmove type check default true"
+                 (monsoon::uci-option-line (make-uci-option "Nullmove" :check
+                                                        :default "true"))))
+    (ok (string= "option name Selectivity type spin default 2 min 0 max 4"
+                 (monsoon::uci-option-line (make-uci-option "Selectivity" :spin
+                                                        :default 2 :min 0 :max 4))))
+    (ok (string= "option name Style type combo default Normal var Solid var Normal var Risky"
+                 (monsoon::uci-option-line (make-uci-option "Style" :combo
+                                                        :default "Normal"
+                                                        :vars '("Solid" "Normal" "Risky")))))
+    (ok (string= "option name NalimovPath type string default c:/tb"
+                 (monsoon::uci-option-line (make-uci-option "NalimovPath" :string
+                                                        :default "c:/tb"))))
+    (ok (string= "option name Clear Hash type button"
+                 (monsoon::uci-option-line (make-uci-option "Clear Hash" :button))))))
+
+(deftest test-uci-isready
+  (testing "isready is answered with readyok"
+    (multiple-value-bind (output result)
+        (handle-line (make-instance 'uci-engine) "isready")
+      (declare (ignore result))
+      (ok (string= "readyok" (string-right-trim '(#\newline) output))))))
+
+(deftest test-uci-setoption
+  (testing "name and value are stored under a downcased name"
+    (let ((engine (make-instance 'uci-engine)))
+      (handle-line engine "setoption name Nullmove value true")
+      (ok (string= "true" (gethash "nullmove" (uci-engine-option-values engine))))
+      (handle-line engine "setoption name Style value Very Risky")
+      (ok (string= "Very Risky" (gethash "style" (uci-engine-option-values engine))))
+      (handle-line engine "setoption name Clear Hash")
+      (ok (nth-value 1 (gethash "clear hash" (uci-engine-option-values engine))))))
+  (testing "a setoption without a name is rejected"
+    (ok (signals-error
+         (handle-line (make-instance 'uci-engine) "setoption value true")))))
+
+(deftest test-uci-debug-command
+  (testing "debug on and off toggle the engine debug flag"
+    (let ((engine (make-instance 'uci-engine)))
+      (handle-line engine "debug on")
+      (ok (uci-engine-debug engine))
+      (handle-line engine "debug off")
+      (ok (null (uci-engine-debug engine))))))
+
+(deftest test-uci-unknown-and-noop-commands
+  (testing "unknown commands are ignored without output or error"
+    (multiple-value-bind (output result)
+        (handle-line (make-instance 'uci-engine) "joho debug on")
+      (ok (null result))
+      (ok (string= "" output))))
+  (testing "stop and ponderhit are accepted no-ops when idle"
+    (dolist (line '("stop" "ponderhit"))
+      (multiple-value-bind (output result)
+          (handle-line (make-instance 'uci-engine) line)
+        (ok (null result))
+        (ok (string= "" output))))))
+
+(deftest test-uci-lifecycle-hooks
+  (testing "ucinewgame and quit reach their hooks"
+    (let ((engine (make-instance 'recorder-engine)))
+        (handle-line engine "ucinewgame")
+      (ok (member :new-game (recorder-events engine)))
+      (multiple-value-bind (output result)
+          (handle-line engine "quit")
+        (declare (ignore output))
+        (ok (eq :quit result)))
+      (ok (member :quit (recorder-events engine)))))
+  (testing "position updates reach the hook with the new position"
+    (let ((engine (make-instance 'recorder-engine)))
+      (handle-line engine "position startpos moves e2e4")
+      (let ((event (find :position (recorder-events engine) :key #'first)))
+        (ok event)
+        (ok (and (occupied-p (second event) (sq :e4))
+                 (eq :white (color-at (second event) (sq :e4)))))))))
+
+(deftest test-uci-position
+  (testing "position startpos resets the engine to the start position"
+    (let ((engine (make-instance 'uci-engine)))
+      (handle-line engine "position startpos moves e2e4")
+      (handle-line engine "position startpos")
+      (let ((position (uci-engine-position engine)))
+        (ok (eq :white (pos-side-to-move position)))
+        (ok (= #b1111 (pos-castling position)))
+        (ok (eq :king (piece-at position (sq :e1)))))))
+  (testing "position moves are applied to the board"
+    (let ((engine (make-instance 'uci-engine)))
+      (handle-line engine "position startpos moves e2e4 e7e5")
+      (let ((position (uci-engine-position engine)))
+        (ok (eq :white (pos-side-to-move position)))
+        (ok (and (occupied-p position (sq :e4))
+                 (eq :white (color-at position (sq :e4)))))
+        (ok (and (occupied-p position (sq :e5))
+                 (eq :black (color-at position (sq :e5)))))
+        (ok (eql (sq :e6) (pos-ep-square position))))))
+  (testing "fen plus moves works, including castling"
+    (let ((engine (make-instance 'uci-engine)))
+      (handle-line engine
+                   (format nil "position fen ~a moves e1g1" *kiwipete-fen*))
+      (let ((position (uci-engine-position engine)))
+        (ok (eq :black (pos-side-to-move position)))
+        (ok (and (occupied-p position (sq :g1))
+                 (eq :king (piece-at position (sq :g1)))))
+        (ok (and (occupied-p position (sq :f1))
+                 (eq :rook (piece-at position (sq :f1)))))
+        (ok (null (pos-ep-square position))))))
+  (testing "an illegal move in the list is rejected"
+    (ok (signals-error
+         (handle-line (make-instance 'uci-engine) "position startpos moves e2e5")))))
+
+(deftest test-uci-go-parameters
+  (testing "all go parameters parse into the parameters struct"
+    (let ((engine (make-instance 'stub-engine)))
+      (handle-line engine
+                   "go wtime 100 btime 200 winc 10 binc 20 movestogo 40 depth 3 nodes 1000 mate 2 movetime 500 infinite")
+      (ok (= 1 (stub-go-count engine)))
+      (let ((params (stub-last-params engine)))
+        (ok (= 100 (uci-go-param-wtime params)))
+        (ok (= 200 (uci-go-param-btime params)))
+        (ok (= 10 (uci-go-param-winc params)))
+        (ok (= 20 (uci-go-param-binc params)))
+        (ok (= 40 (uci-go-param-movestogo params)))
+        (ok (= 3 (uci-go-param-depth params)))
+        (ok (= 1000 (uci-go-param-nodes params)))
+        (ok (= 2 (uci-go-param-mate params)))
+        (ok (= 500 (uci-go-param-movetime params)))
+        (ok (eq t (uci-go-param-infinite params)))
+        (ok (null (uci-go-param-ponder params)))
+        (ok (null (uci-go-param-searchmoves params))))))
+  (testing "searchmoves parses to legal moves and stops at keywords"
+    (let ((engine (make-instance 'stub-engine)))
+      (handle-line engine "go searchmoves e2e4 d2d4 depth 2")
+      (let ((params (stub-last-params engine)))
+        (ok (= 2 (length (uci-go-param-searchmoves params))))
+        (ok (string= "e2e4"
+                     (uci-move-string (first (uci-go-param-searchmoves params)))))
+        (ok (string= "d2d4"
+                     (uci-move-string (second (uci-go-param-searchmoves params)))))
+        (ok (= 2 (uci-go-param-depth params))))))
+  (testing "a bare go parses with all parameters unset"
+    (let ((engine (make-instance 'stub-engine)))
+      (handle-line engine "go")
+      (ok (= 1 (stub-go-count engine)))
+      (ok (null (uci-go-param-depth (stub-last-params engine)))))))
+
+(deftest test-uci-bestmove
+  (testing "string best and ponder moves format directly"
+    (multiple-value-bind (output result)
+        (handle-line (make-instance 'stub-engine) "go depth 1")
+      (declare (ignore result))
+      (ok (has-line "bestmove e2e4 ponder e7e5" output))))
+  (testing "a move object formats through the board representation"
+    (let* ((position (position-from-fen *startpos-fen*))
+           (move (find-legal-move position (sq :e2) (sq :e4)))
+           (engine (make-instance 'stub-engine :response (cons move nil))))
+      (ok move)
+      (multiple-value-bind (output result)
+          (handle-line engine "go depth 1")
+        (declare (ignore result))
+        (ok (has-line "bestmove e2e4" output))
+        (ok (not (search "ponder" output :test #'char=))))))
+  (testing "no best move sends the null move"
+    (multiple-value-bind (output result)
+        (handle-line (make-instance 'stub-engine :response '(nil . nil))
+                     "go depth 1")
+      (declare (ignore result))
+      (ok (has-line "bestmove 0000" output)))))
+
+(deftest test-uci-move-string
+  (testing "null and string moves pass through"
+    (ok (string= "0000" (uci-move-string nil)))
+    (ok (string= "e2e4" (uci-move-string "e2e4"))))
+  (testing "quiet, promotion and castling moves format per spec"
+    (let ((position (position-from-fen *startpos-fen*)))
+      (ok (string= "e2e4"
+                   (uci-move-string
+                    (find-legal-move position (sq :e2) (sq :e4))))))
+    (let ((position (position-from-fen *promotion-fen*)))
+      (ok (string= "e7e8q"
+                   (uci-move-string
+                    (find-legal-move position (sq :e7) (sq :e8)
+                                      :promotion :queen))))
+      (ok (string= "e7e8n"
+                   (uci-move-string
+                    (find-legal-move position (sq :e7) (sq :e8)
+                                      :promotion :knight)))))
+    (let ((position (position-from-fen *castle-fen*)))
+      (ok (string= "e1g1"
+                   (uci-move-string
+                    (find-legal-move position (sq :e1) (sq :g1))))))))
+
+(deftest test-uci-parse-move
+  (testing "legal moves round-trip through parse and format"
+    (let ((position (position-from-fen *startpos-fen*)))
+      (ok (string= "e2e4" (uci-move-string (uci-parse-move position "e2e4"))))
+      (ok (string= "g1f3" (uci-move-string (uci-parse-move position "g1f3")))))
+    (let ((position (position-from-fen *promotion-fen*)))
+      (ok (string= "e7e8q" (uci-move-string (uci-parse-move position "e7e8q"))))))
+  (testing "illegal and malformed moves are rejected"
+    (let ((position (position-from-fen *startpos-fen*)))
+      (ok (signals-error (uci-parse-move position "e2e5")))
+      (ok (signals-error (uci-parse-move position "e2")))
+      (ok (signals-error (uci-parse-move position "e9e5"))))))
+
+(deftest test-uci-run-loop
+  (testing "a full script drives handshake, position, search and quit"
+    (let* ((engine (make-instance 'stub-engine))
+           (result nil)
+           (output
+            (with-output-to-string (out)
+              (with-input-from-string
+                  (in "uci
+isready
+position startpos
+go depth 1
+quit
+")
+                (setf result (uci-run engine :input in :output out))))))
+      (ok (eq :quit result))
+      (ok (has-line "uciok" output))
+      (ok (has-line "readyok" output))
+      (ok (has-line "bestmove e2e4 ponder e7e5" output))))
+  (testing "input ending without quit returns nil"
+    (let* ((engine (make-instance 'stub-engine))
+           (result nil)
+           (output
+            (with-output-to-string (out)
+              (with-input-from-string (in "isready
+")
+                (setf result (uci-run engine :input in :output out))))))
+      (ok (null result))
+      (ok (has-line "readyok" output))))
+  (testing "a bad command is reported and the loop continues"
+    (let ((engine (make-instance 'stub-engine)))
+      (let ((output
+             (with-output-to-string (out)
+               (with-input-from-string
+                   (in "position bogus
+isready
+quit
+")
+                 (uci-run engine :input in :output out)))))
+        (ok (search "info string UCI error" output :test #'char=))
+        (ok (has-line "readyok" output))))))

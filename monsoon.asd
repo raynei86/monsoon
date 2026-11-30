@@ -23,6 +23,7 @@
                "rove")
   :components ((:module "tests"
                 :components
-                ((:file "main"))))
+                ((:file "main")
+                 (:file "uci"))))
   :description "Test system for monsoon"
   :perform (test-op (op c) (symbol-call :rove :run c)))
