@@ -48,6 +48,8 @@
    #:uci-engine-author
    #:uci-engine-options
      #:uci-engine-search-function
+     #:uci-engine-output
+     #:uci-send-info
    #:uci-new-game
    #:uci-set-option
    #:uci-position-updated

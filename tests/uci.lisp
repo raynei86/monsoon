@@ -486,3 +486,53 @@ quit
       (handle-line engine "setoption name Anything value 5")
       (ok (string= "5" (gethash "anything" (uci-engine-option-values engine))))
       (ok (signals-error (uci-option-value engine "Anything"))))))
+
+(deftest test-uci-info-reporting
+  (testing "info lines follow the spec field spellings and order"
+    (ok (string= "info depth 12 seldepth 14 multipv 1 score cp 214 time 1242 nodes 2124 nps 34928 pv e2e4 e7e5 g1f3"
+                 (monsoon::uci-info-line :depth 12 :seldepth 14 :multipv 1
+                                         :score-cp 214 :time 1242 :nodes 2124
+                                         :nps 34928
+                                         :pv '("e2e4" "e7e5" "g1f3"))))
+    (ok (string= "info depth 9 score mate 3"
+                 (monsoon::uci-info-line :depth 9 :score-mate 3)))
+    (ok (string= "info depth 9 score cp 30 lowerbound"
+                 (monsoon::uci-info-line :depth 9 :score-cp 30 :lowerbound t)))
+    (ok (string= "info depth 1 string hello"
+                 (monsoon::uci-info-line :depth 1 :string "hello")))
+    (ok (string= "info currmove e2e4 currmovenumber 1"
+                 (monsoon::uci-info-line :currmove "e2e4" :currmovenumber 1)))
+    (ok (signals-error (monsoon::uci-info-line :seldepth 3)))
+    (ok (signals-error (monsoon::uci-info-line :depth 3
+                                               :score-cp 1 :score-mate 2)))
+    (ok (signals-error (monsoon::uci-info-line :depth 3 :lowerbound t))))
+  (testing "the search reports progress through the engine's stream"
+    (let ((engine (make-instance
+                   'uci-engine
+                   :search-function (lambda (engine position params)
+                                      (declare (ignore position params))
+                                      (uci-send-info engine :depth 5 :score-cp 30)
+                                      (values "e2e4" nil)))))
+      (multiple-value-bind (output result)
+          (handle-line engine "go depth 5")
+        (declare (ignore result))
+        (ok (has-line "info depth 5 score cp 30" output))
+        (ok (has-line "bestmove e2e4" output)))))
+  (testing "the final info from the third value precedes bestmove"
+    (let ((engine (make-instance
+                   'uci-engine
+                   :search-function (lambda (engine position params)
+                                      (declare (ignore engine position params))
+                                      (values "d2d4" nil
+                                              '(:depth 3 :score-cp 12 :nodes 100))))))
+      (multiple-value-bind (output result)
+          (handle-line engine "go depth 3")
+        (declare (ignore result))
+        (ok (has-line "info depth 3 score cp 12 nodes 100" output))
+        (ok (< (search "info depth 3" output :test #'char=)
+               (search "bestmove d2d4" output :test #'char=))))))
+  (testing "pv moves format from move objects"
+    (let* ((position (position-from-fen *startpos-fen*))
+           (move (find-legal-move position (sq :e2) (sq :e4))))
+      (ok (string= "info pv e2e4 e7e5"
+                   (monsoon::uci-info-line :pv (list move "e7e5")))))))

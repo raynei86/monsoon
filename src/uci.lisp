@@ -51,7 +51,10 @@
    (search-function
     :accessor uci-engine-search-function
     :initarg :search-function
-    :initform nil)))
+    :initform nil)
+   (output
+    :accessor uci-engine-output
+    :initform *standard-output*)))
 
 (defgeneric uci-engine-name (engine)
   (:documentation "Return the engine name string sent in the UCI 'id name' response.
@@ -87,9 +90,11 @@ update incremental evaluators). The default implementation does nothing."))
 (defgeneric uci-go (engine parameters)
     (:documentation "Called when the GUI sends a 'go' command. PARAMETERS is a UCI-GO-PARAMETERS
 struct whose slots hold the search constraints (depth, movetime, wtime/btime, etc.). The method
-must return two values: (1) the best move (a MOVE object, a UCI move string, or NIL to send
-'bestmove 0000'), and (2) an optional ponder move or NIL. The default method calls the engine's
-:search-function as (funcall search engine position parameters); override it or supply the slot."))
+returns (1) the best move (a MOVE object, a UCI move string, or NIL to send 'bestmove 0000'),
+(2) an optional ponder move or NIL, and (3) optionally a plist of UCI-SEND-INFO fields (like
+(:depth 8 :score-cp 35 :nodes 100)) that the framework sends as the final info line before
+bestmove. The default method calls the engine's :search-function as (funcall search engine
+position parameters); override it or supply the slot."))
 
 (defgeneric uci-stop (engine)
   (:documentation "Called when the GUI sends 'stop', requesting that the engine stop searching
@@ -482,10 +487,60 @@ the option's declared default (coerced) when the GUI has not set a value."
         (uci-write-line stream
                         (format nil "bestmove ~a" bestmove-string)))))
 
+(defun uci-info-line (&key depth seldepth time nodes nps pv
+                            score-cp score-mate lowerbound upperbound
+                            currmove currmovenumber hashfull multipv string)
+  "Format one UCI 'info' line; see UCI-SEND-INFO for the field meanings."
+  (when (and seldepth (not depth))
+    (error "seldepth requires depth in the same info line."))
+  (when (and score-cp score-mate)
+    (error "Pass either score-cp or score-mate, not both."))
+  (when (and lowerbound upperbound)
+    (error "Pass either lowerbound or upperbound, not both."))
+  (when (and (or lowerbound upperbound) (not (or score-cp score-mate)))
+    (error "lowerbound and upperbound require a score."))
+  (let ((fields '()))
+    (flet ((add (control &rest args)
+               (push (apply #'format nil control args) fields)))
+      (when depth (add "depth ~d" depth))
+      (when seldepth (add "seldepth ~d" seldepth))
+      (when multipv (add "multipv ~d" multipv))
+      (cond (score-cp
+             (add "score cp ~d~@[ ~a~]" score-cp
+                  (cond (lowerbound "lowerbound") (upperbound "upperbound"))))
+            (score-mate
+             (add "score mate ~d~@[ ~a~]" score-mate
+                  (cond (lowerbound "lowerbound") (upperbound "upperbound")))))
+      (when time (add "time ~d" time))
+      (when nodes (add "nodes ~d" nodes))
+      (when nps (add "nps ~d" nps))
+      (when currmove (add "currmove ~a" (uci-move-string currmove)))
+      (when currmovenumber (add "currmovenumber ~d" currmovenumber))
+      (when hashfull (add "hashfull ~d" hashfull))
+      (when pv (add "pv ~{~a~^ ~}" (mapcar #'uci-move-string pv)))
+      (when string (add "string ~a" string)))
+    (format nil "info~{ ~a~}" (nreverse fields))))
+
+(defun uci-send-info (engine &rest keys &key depth seldepth time nodes nps pv
+                                      score-cp score-mate lowerbound upperbound
+                                      currmove currmovenumber hashfull multipv
+                                      string)
+  "Send one UCI 'info' line through ENGINE's output stream. Call this from a
+search function to report progress: DEPTH/SELDEPTH are plies, TIME is
+milliseconds, NODES/NPS/HASHFULL are integers, CURRMOVE is a move,
+CURRMOVENUMBER counts from 1, PV is a list of moves (objects or UCI strings),
+the score is SCORE-CP in centipawns or SCORE-MATE in moves (negative when
+being mated) optionally flagged LOWERBOUND/UPPERBOUND, and STRING is verbatim."
+  (declare (ignore depth seldepth time nodes nps pv score-cp score-mate
+                   lowerbound upperbound currmove currmovenumber hashfull
+                   multipv string))
+  (uci-write-line (uci-engine-output engine) (apply #'uci-info-line keys)))
+
 (defun uci-handle-line (engine line &key (output *standard-output*))
   (when (uci-engine-debug engine)
     ;; Debug mode: report received commands via info string, per the spec.
     (uci-write-line output (format nil "info string UCI: ~a" line)))
+  (setf (uci-engine-output engine) output)
   (let ((tokens (tokens line)))
     (when tokens
       (let ((command (string-downcase (first tokens))))
@@ -502,11 +557,13 @@ the option's declared default (coerced) when the GUI has not set a value."
            (uci-parse-setoption engine tokens))
           ((string= command "position")
            (uci-parse-position engine tokens))
-          ((string= command "go")
-           (let ((params (uci-parse-go engine tokens)))
-             (multiple-value-bind (bestmove ponder)
-                 (uci-go engine params)
-               (uci-send-bestmove output bestmove ponder))))
+            ((string= command "go")
+             (let ((params (uci-parse-go engine tokens)))
+               (multiple-value-bind (bestmove ponder info)
+                   (uci-go engine params)
+                 (when info
+                   (uci-write-line output (apply #'uci-info-line info)))
+                 (uci-send-bestmove output bestmove ponder))))
           ((string= command "stop")
            (uci-stop engine))
           ((string= command "ponderhit")
