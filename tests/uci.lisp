@@ -671,3 +671,32 @@ quit
       (let ((output (get-output-stream-string out)))
         (ok (has-line "bestmove d2d4" output))
         (ok (not (search "go ignored" output :test #'char=)))))))
+
+(deftest test-uci-time-budget
+  (testing "the budget splits the side clock over the remaining moves"
+    (let ((position (position-from-fen *startpos-fen*)))
+      (ok (= 2000 (uci-movetime-budget
+                   position
+                   (make-uci-go-parameters :wtime 60000))))
+      (ok (= 1500 (uci-movetime-budget
+                   position
+                   (make-uci-go-parameters :wtime 60000 :movestogo 40))))
+      (ok (= 2 (uci-movetime-budget
+                position
+                (make-uci-go-parameters :wtime 80))))))
+  (testing "the budget follows the side to move and adds the increment"
+    (let ((position (position-from-fen
+                     "rnbqkbnr/pppppppp/8/8/4P3/8/PPPPPPPP/RNBQKBNR b KQkq - 0 1")))
+      (ok (= 800 (uci-movetime-budget
+                  position
+                  (make-uci-go-parameters :btime 30000 :binc 200
+                                           :movestogo 50))))
+      (ok (null (uci-movetime-budget
+                 position
+                 (make-uci-go-parameters :wtime 30000))))))
+  (testing "no clock leaves the search unlimited"
+    (let ((position (position-from-fen *startpos-fen*)))
+      (ok (null (uci-movetime-budget position (make-uci-go-parameters))))
+      (ok (null (uci-movetime-budget
+                 position
+                 (make-uci-go-parameters :winc 500)))))))

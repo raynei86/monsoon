@@ -581,6 +581,27 @@ when its time budget or UCI-STOP-REQUESTED-P says so."
   (with-lock-held ((uci-engine-output-lock engine))
     (uci-engine-ponder-hit-flag engine)))
 
+(defun uci-movetime-budget (position params &key (moves-assumed 30)
+                                          (time-fraction 1/2))
+  "Return a suggested search budget in milliseconds for the side to move in
+POSITION, computed from the clock fields of PARAMS (a UCI-GO-PARAMETERS
+struct): the side clock divided by MOVESTOGO or MOVES-ASSUMED, plus the
+side increment, capped at TIME-FRACTION of the remaining clock and never
+below 1. Returns NIL when the side has no clock in PARAMS, so depth-,
+nodes- or infinite-limited searches stay unlimited. A search may use this
+for a normal go or after UCI-PONDER-HIT-P switches it to timed; callers
+managing time themselves can ignore it."
+  (let* ((white-p (eq :white (pos-side-to-move position)))
+         (clock (if white-p (uci-go-param-wtime params)
+                    (uci-go-param-btime params)))
+         (inc (or (if white-p (uci-go-param-winc params)
+                    (uci-go-param-binc params))
+                  0))
+         (moves (max 1 (or (uci-go-param-movestogo params) moves-assumed))))
+    (when clock
+      (max 1 (min (floor (* clock time-fraction))
+                  (+ (floor clock moves) inc))))))
+
 (defun uci-launch-search (engine params)
   "Start ENGINE's search on a worker thread; the worker sends the final info
 line and 'bestmove' itself. A 'go' arriving while a live search runs is

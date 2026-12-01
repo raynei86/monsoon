@@ -54,6 +54,7 @@
      #:uci-send-info
      #:uci-stop-requested-p
      #:uci-ponder-hit-p
+     #:uci-movetime-budget
    #:uci-new-game
    #:uci-set-option
    #:uci-position-updated
