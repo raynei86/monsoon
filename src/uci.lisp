@@ -54,7 +54,20 @@
     :initform nil)
    (output
     :accessor uci-engine-output
-    :initform *standard-output*)))
+    :initform *standard-output*)
+   (synchronous
+    :accessor uci-engine-synchronous
+    :initarg :synchronous
+    :initform nil)
+   (output-lock
+    :reader uci-engine-output-lock
+    :initform (make-lock "uci output"))
+   (stop-flag
+    :accessor uci-engine-stop-flag
+    :initform nil)
+   (search-thread
+    :accessor uci-engine-search-thread
+    :initform nil)))
 
 (defgeneric uci-engine-name (engine)
   (:documentation "Return the engine name string sent in the UCI 'id name' response.
@@ -97,11 +110,10 @@ bestmove. The default method calls the engine's :search-function as (funcall sea
 position parameters); override it or supply the slot."))
 
 (defgeneric uci-stop (engine)
-  (:documentation "Called when the GUI sends 'stop', requesting that the engine stop searching
-as soon as possible and send a 'bestmove' response. Because UCI-GO is currently called
-synchronously, this hook is invoked only after UCI-GO has already returned. Subclasses that
-launch a background search thread should set a flag here to terminate the search. The default
-implementation does nothing."))
+    (:documentation "Called when the GUI sends 'stop', requesting that the engine stop searching
+as soon as possible and send a 'bestmove' response. The default method sets the engine's
+stop flag under its lock; a running search polls it with UCI-STOP-REQUESTED-P and should
+return promptly so the framework can send the final info and bestmove."))
 
 (defgeneric uci-ponderhit (engine)
   (:documentation "Called when the GUI sends 'ponderhit', indicating that the position being
@@ -115,9 +127,9 @@ Engines can use this hook to perform any deferred initialization that should be 
 the GUI considers the engine ready. The default implementation does nothing."))
 
 (defgeneric uci-quit (engine)
-  (:documentation "Called when the GUI sends 'quit', instructing the engine to exit as soon as
-possible. UCI-RUN will stop reading input after this returns. Subclasses should release
-resources and terminate any background threads here. The default implementation does nothing."))
+    (:documentation "Called when the GUI sends 'quit', instructing the engine to exit as soon as
+possible. UCI-RUN will stop reading input after this returns. The default method requests a
+stop so a running search worker exits; subclasses should release additional resources here."))
 
 (defmethod uci-engine-name ((engine uci-engine))
   (slot-value engine 'name))
@@ -160,7 +172,9 @@ resources and terminate any background threads here. The default implementation 
     (funcall search engine (uci-engine-position engine) parameters)))
 
 (defmethod uci-stop ((engine uci-engine))
-  nil)
+  (with-lock-held ((uci-engine-output-lock engine))
+    (setf (uci-engine-stop-flag engine) t)
+    nil))
 
 (defmethod uci-ponderhit ((engine uci-engine))
   nil)
@@ -169,7 +183,7 @@ resources and terminate any background threads here. The default implementation 
   nil)
 
 (defmethod uci-quit ((engine uci-engine))
-  nil)
+  (uci-stop engine))
 
 (defun uci-option-type-string (type)
   (ecase type
@@ -465,26 +479,27 @@ the option's declared default (coerced) when the GUI has not set a value."
              (setf cursor (rest cursor))))))
     params))
 
-(defun uci-write-line (stream line)
-  (format stream "~a~%" line)
-  (finish-output stream))
+(defun uci-write-line (engine line)
+  "Write LINE to ENGINE's output stream under the engine's output lock."
+  (with-lock-held ((uci-engine-output-lock engine))
+    (let ((stream (uci-engine-output engine)))
+      (format stream "~a~%" line)
+      (finish-output stream))))
 
-(defun uci-send-id (engine stream)
-  (uci-write-line stream
-                  (format nil "id name ~a" (uci-engine-name engine)))
-  (uci-write-line stream
-                  (format nil "id author ~a" (uci-engine-author engine)))
+(defun uci-send-id (engine)
+  (uci-write-line engine (format nil "id name ~a" (uci-engine-name engine)))
+  (uci-write-line engine (format nil "id author ~a" (uci-engine-author engine)))
   (dolist (option (uci-engine-options engine))
-    (uci-write-line stream (uci-option-line option))))
+    (uci-write-line engine (uci-option-line option))))
 
-(defun uci-send-bestmove (stream bestmove &optional ponder)
+(defun uci-send-bestmove (engine bestmove &optional ponder)
   (let ((bestmove-string (uci-move-string bestmove)))
     (if ponder
-        (uci-write-line stream
+        (uci-write-line engine
                         (format nil "bestmove ~a ponder ~a"
                                 bestmove-string
                                 (uci-move-string ponder)))
-        (uci-write-line stream
+        (uci-write-line engine
                         (format nil "bestmove ~a" bestmove-string)))))
 
 (defun uci-info-line (&key depth seldepth time nodes nps pv
@@ -534,23 +549,68 @@ being mated) optionally flagged LOWERBOUND/UPPERBOUND, and STRING is verbatim."
   (declare (ignore depth seldepth time nodes nps pv score-cp score-mate
                    lowerbound upperbound currmove currmovenumber hashfull
                    multipv string))
-  (uci-write-line (uci-engine-output engine) (apply #'uci-info-line keys)))
+    (uci-write-line engine (apply #'uci-info-line keys)))
+
+(defun uci-stop-requested-p (engine)
+  "True after the GUI sends 'stop' or 'quit' while a search runs. A search
+function should poll this periodically and return promptly when it holds."
+  (with-lock-held ((uci-engine-output-lock engine))
+    (uci-engine-stop-flag engine)))
+
+(defun uci-engine-searching-p (engine)
+  "True while an asynchronous search worker thread is running."
+  (with-lock-held ((uci-engine-output-lock engine))
+    (and (uci-engine-search-thread engine)
+         (thread-alive-p (uci-engine-search-thread engine)))))
+
+(defun uci-launch-search (engine params)
+  "Start ENGINE's search on a worker thread; the worker sends the final info
+line and 'bestmove' itself. A 'go' arriving while a search runs is refused
+with an info string (the spec forbids this sequence). The stop flag is reset
+first so UCI-STOP-REQUESTED-P starts clear. Position and setoption commands
+arriving mid-search (also forbidden by the spec) update the engine for the
+next go without disturbing the running search."
+  (let ((busy nil))
+    (with-lock-held ((uci-engine-output-lock engine))
+      (setf busy (and (uci-engine-search-thread engine)
+                      (thread-alive-p (uci-engine-search-thread engine))))
+      (unless busy
+        (setf (uci-engine-stop-flag engine) nil)
+        (setf (uci-engine-search-thread engine)
+              (make-thread
+               (lambda ()
+                 (multiple-value-bind (bestmove ponder info)
+                     (handler-case (uci-go engine params)
+                       (error (condition)
+                         (uci-write-line
+                          engine
+                          (format nil "info string UCI error: ~a" condition))
+                         (values nil nil nil)))
+                   (when info
+                     (uci-write-line engine (apply #'uci-info-line info)))
+                   (uci-send-bestmove engine bestmove ponder))
+                 (with-lock-held ((uci-engine-output-lock engine))
+                   (setf (uci-engine-search-thread engine) nil)))
+               :name "uci-search"))))
+    (when busy
+      (uci-write-line engine
+                      "info string go ignored: a search is already running"))))
 
 (defun uci-handle-line (engine line &key (output *standard-output*))
   (when (uci-engine-debug engine)
     ;; Debug mode: report received commands via info string, per the spec.
-    (uci-write-line output (format nil "info string UCI: ~a" line)))
+      (uci-write-line engine (format nil "info string UCI: ~a" line)))
   (setf (uci-engine-output engine) output)
   (let ((tokens (tokens line)))
     (when tokens
       (let ((command (string-downcase (first tokens))))
         (cond
-          ((string= command "uci")
-           (uci-send-id engine output)
-           (uci-write-line output "uciok"))
+            ((string= command "uci")
+             (uci-send-id engine)
+             (uci-write-line engine "uciok"))
           ((string= command "isready")
            (uci-ready engine)
-           (uci-write-line output "readyok"))
+             (uci-write-line engine "readyok"))
           ((string= command "ucinewgame")
            (uci-new-game engine))
           ((string= command "setoption")
@@ -559,11 +619,13 @@ being mated) optionally flagged LOWERBOUND/UPPERBOUND, and STRING is verbatim."
            (uci-parse-position engine tokens))
             ((string= command "go")
              (let ((params (uci-parse-go engine tokens)))
-               (multiple-value-bind (bestmove ponder info)
-                   (uci-go engine params)
-                 (when info
-                   (uci-write-line output (apply #'uci-info-line info)))
-                 (uci-send-bestmove output bestmove ponder))))
+               (if (uci-engine-synchronous engine)
+                   (multiple-value-bind (bestmove ponder info)
+                       (uci-go engine params)
+                     (when info
+                       (uci-write-line engine (apply #'uci-info-line info)))
+                     (uci-send-bestmove engine bestmove ponder))
+                   (uci-launch-search engine params))))
           ((string= command "stop")
            (uci-stop engine))
           ((string= command "ponderhit")
@@ -585,6 +647,6 @@ being mated) optionally flagged LOWERBOUND/UPPERBOUND, and STRING is verbatim."
                (when (eq (uci-handle-line engine line :output output) :quit)
                  (return :quit))
              (error (condition)
-               (uci-write-line output
-                               (format nil "info string UCI error: ~a"
-                                       condition))))))
+                 (uci-write-line engine
+                                 (format nil "info string UCI error: ~a"
+                                         condition))))))

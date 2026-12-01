@@ -2,6 +2,8 @@
   (:use :cl)
   (:shadow :position)
   (:import-from :serapeum #:defconst #:tokens)
+  (:import-from :bordeaux-threads
+   #:make-lock #:with-lock-held #:make-thread #:thread-alive-p)
 
   (:export
    #:square
@@ -50,6 +52,7 @@
      #:uci-engine-search-function
      #:uci-engine-output
      #:uci-send-info
+     #:uci-stop-requested-p
    #:uci-new-game
    #:uci-set-option
    #:uci-position-updated

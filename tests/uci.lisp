@@ -63,8 +63,9 @@ optionally restricted to a PROMOTION piece."
              :reader stub-response)
    (last-params :initform nil
                 :accessor stub-last-params)
-   (go-count :initform 0
-             :accessor stub-go-count))
+     (go-count :initform 0
+               :accessor stub-go-count))
+  (:default-initargs :synchronous t)
   (:documentation "A search stub in the current subclass-and-override style.
 RESPONSE is a cons of best move to ponder move; either may be a move
 object, a UCI move string, or NIL."))
@@ -408,7 +409,8 @@ quit
                                  :search-function
                                  (lambda (engine position params)
                                    (declare (ignore engine position params))
-                                   (values "d2d4" nil)))))
+                                     (values "d2d4" nil))
+                                   :synchronous t)))
       (multiple-value-bind (output result)
           (handle-line engine "uci")
         (declare (ignore result))
@@ -426,7 +428,8 @@ quit
                                   :search-function
                                   (lambda (engine position params)
                                     (setf seen (list engine position params))
-                                    (values "e2e4" nil)))))
+                                      (values "e2e4" nil))
+                                    :synchronous t)))
       (handle-line engine "position startpos moves e2e4 e7e5")
       (handle-line engine "go depth 3")
       (ok (eq engine (first seen)))
@@ -435,7 +438,7 @@ quit
       (ok (= 3 (uci-go-param-depth (third seen))))))
   (testing "a bare engine without a search function still reports the gap"
     (ok (signals-error
-         (handle-line (make-instance 'uci-engine) "go depth 1")))))
+           (handle-line (make-instance 'uci-engine :synchronous t) "go depth 1")))))
 
 (deftest test-uci-typed-options
   (testing "check options coerce at set time and default at read time"
@@ -512,7 +515,8 @@ quit
                    :search-function (lambda (engine position params)
                                       (declare (ignore position params))
                                       (uci-send-info engine :depth 5 :score-cp 30)
-                                      (values "e2e4" nil)))))
+                                        (values "e2e4" nil))
+                                   :synchronous t)))
       (multiple-value-bind (output result)
           (handle-line engine "go depth 5")
         (declare (ignore result))
@@ -524,7 +528,8 @@ quit
                    :search-function (lambda (engine position params)
                                       (declare (ignore engine position params))
                                       (values "d2d4" nil
-                                              '(:depth 3 :score-cp 12 :nodes 100))))))
+                                                  '(:depth 3 :score-cp 12 :nodes 100)))
+                     :synchronous t)))
       (multiple-value-bind (output result)
           (handle-line engine "go depth 3")
         (declare (ignore result))
@@ -536,3 +541,67 @@ quit
            (move (find-legal-move position (sq :e2) (sq :e4))))
       (ok (string= "info pv e2e4 e7e5"
                    (monsoon::uci-info-line :pv (list move "e7e5")))))))
+
+(deftest test-uci-async-search
+  (testing "go returns immediately, isready is answered mid-search, and stop settles it"
+    (let* ((out (make-string-output-stream))
+           (engine (make-instance
+                    'uci-engine
+                    :synchronous nil
+                    :search-function
+                    (lambda (engine position params)
+                      (declare (ignore position params))
+                      (loop until (uci-stop-requested-p engine)
+                            do (sleep 0.005))
+                      (values "e2e4" nil)))))
+      (uci-handle-line engine "go depth 5" :output out)
+      (sleep 0.05)
+      (ok (monsoon::uci-engine-searching-p engine))
+      (uci-handle-line engine "isready" :output out)
+      (let ((output (get-output-stream-string out)))
+        (ok (has-line "readyok" output))
+        (ok (not (search "bestmove" output :test #'char=))))
+      (uci-handle-line engine "stop" :output out)
+      (loop for i below 2000
+            until (null (monsoon::uci-engine-searching-p engine))
+            do (sleep 0.005))
+      (let ((output (get-output-stream-string out)))
+        (ok (has-line "bestmove e2e4" output)))))
+  (testing "a second go while searching is refused with an info string"
+    (let* ((out (make-string-output-stream))
+           (engine (make-instance
+                    'uci-engine
+                    :synchronous nil
+                    :search-function
+                    (lambda (engine position params)
+                      (declare (ignore position params))
+                      (loop until (uci-stop-requested-p engine)
+                            do (sleep 0.005))
+                      (values "e2e4" nil)))))
+      (uci-handle-line engine "go depth 5" :output out)
+      (sleep 0.05)
+      (uci-handle-line engine "go depth 5" :output out)
+      (let ((output (get-output-stream-string out)))
+        (ok (search "info string go ignored" output :test #'char=)))
+      (uci-handle-line engine "stop" :output out)
+      (loop for i below 2000
+            until (null (monsoon::uci-engine-searching-p engine))
+            do (sleep 0.005))
+      (ok (not (monsoon::uci-engine-searching-p engine)))))
+  (testing "a search error still yields a bestmove so the GUI is not left waiting"
+    (let* ((out (make-string-output-stream))
+           (engine (make-instance
+                    'uci-engine
+                    :synchronous nil
+                    :search-function
+                    (lambda (engine position params)
+                      (declare (ignore engine position params))
+                      (error "search exploded")))))
+      (uci-handle-line engine "go depth 5" :output out)
+      (loop for i below 2000
+            until (null (monsoon::uci-engine-searching-p engine))
+            do (sleep 0.005))
+      (let ((output (get-output-stream-string out)))
+        (ok (search "info string UCI error: search exploded" output
+                    :test #'char=))
+        (ok (has-line "bestmove 0000" output))))))

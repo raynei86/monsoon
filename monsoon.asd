@@ -2,7 +2,7 @@
   :version "0.0.1"
   :author "Lihui Zhang"
   :license "MIT"
-  :depends-on ("serapeum")
+  :depends-on ("serapeum" "bordeaux-threads")
   :components ((:module "src"
                 :components
                 ((:file "package")
