@@ -64,65 +64,65 @@ seen in `src/types.lisp`.
 
 ## UCI protocol
 
-- `uci-engine` — base class for UCI-capable engines. Override
-  `uci-engine-name`, `uci-engine-author`, and `uci-go` at minimum.
+- `uci-engine` — the engine class. Build one with `make-instance` and
+  initargs; no subclassing needed: `:name` and `:author` (the id lines),
+  `:options` (a list of `uci-option`), `:search-function`, `:synchronous`
+  (t runs `go` inline; the default nil launches a bordeaux-threads worker),
+  and `:ponder-capable` (advertises the Ponder option). Subclasses may
+  still override any `uci-*` generic.
 - `+uci-startpos-fen+` — FEN string for the standard starting position.
-- `uci-run` — read/evaluate UCI commands from an input stream and emit
+- `uci-run` — the blocking UCI loop reading an input stream and writing
   responses to an output stream.
-- `uci-handle-line` — parse a single UCI command line and dispatch it
-  to the appropriate engine hooks.
-- `uci-go-parameters` — struct holding parsed `go` command settings,
-  accessible via `uci-go-param-depth`, `uci-go-param-wtime`,
-  `uci-go-param-searchmoves`, etc.
-- `uci-option` — struct describing an engine option. Provide a list of
-  these via `uci-engine-options`.
+- `uci-handle-line` — parse and dispatch a single UCI command line.
+- `uci-go-parameters` — struct holding parsed `go` settings, accessible via
+  `uci-go-param-depth`, `uci-go-param-wtime`, `uci-go-param-searchmoves`,
+  etc.
+- `uci-option` — an option declaration (name, type, default, min, max,
+  vars, on-press). `uci-option-value` returns the typed current value,
+  coerced by the declared type with the default as fallback; button options
+  take an `:on-press` callback fired on `setoption`.
 - `uci-parse-move` — parse and validate a UCI move string in a given position.
 - `uci-move-string` — format a move (or `NIL`) into a UCI move string.
+- `uci-send-info` — send one info line (depth, score, pv, ...) through the
+  engine's output; call it from a search to report progress.
+- `uci-stop-requested-p` — true after the GUI sends stop or quit; a running
+  search should poll it and return promptly.
+- `uci-ponder-hit-p` — true after ponderhit; a pondering search should poll
+  it and switch to its timed logic.
+- `uci-movetime-budget` — a suggested per-move budget in ms from the go
+  clock parameters; returns nil when no clock was given.
 
 ### UCI quickstart
 
-Define a subclass of `uci-engine`, then provide engine identity and search
-hooks. `uci-go` should return `(values bestmove ponder)` where each move can be
-a Monsoon `move` struct or a UCI string like `"e2e4"`.
+Provide a search function; the framework owns the wire protocol:
 
 ```lisp
-(defclass my-engine (monsoon:uci-engine) ())
-
-(defmethod monsoon:uci-engine-name ((engine my-engine))
-  "My Engine")
-
-(defmethod monsoon:uci-engine-author ((engine my-engine))
-  "Your Name")
-
-(defun my-best-move (position params)
-  ;; Replace with your own search.
-  (declare (ignore params))
-  (first (monsoon:generate-moves position)))
-
-(defmethod monsoon:uci-go ((engine my-engine) params)
-  ;; Replace this with your existing search function.
-  (let ((best (my-best-move (monsoon:uci-engine-position engine) params)))
-    (values best nil)))
-
-;; Start the protocol loop.
-(monsoon:uci-run (make-instance 'my-engine))
+(monsoon:uci-run
+ (make-instance 'monsoon:uci-engine
+                :name "My Engine"
+                :author "Me"
+                :search-function
+                (lambda (engine position params)
+                  ;; Your search here. Poll
+                  ;; (monsoon:uci-stop-requested-p engine) and return
+                  ;; promptly once it holds.
+                  (let ((moves (monsoon:generate-legal-moves position)))
+                    (values (first moves)      ; best move
+                            (second moves)     ; optional ponder move
+                            '(:depth 1)))))   ; final info before bestmove
 ```
 
-### Wrapping an existing best-move function
+The search is called as `(search engine position params)` and returns
+`(values bestmove ponder info)`: the best move (a move object, a UCI
+string, or nil to send 0000), an optional ponder move, and an optional
+plist of `uci-send-info` fields the framework formats as the final info
+line before bestmove.
 
-If you already have a function that picks a best move, just call it from
-`uci-go` and return the result. Use `uci-engine-position` for the current
-position and the parsed `go` settings via `params`.
-
-```lisp
-(defun pick-best-move (position)
-  ;; Your existing logic here, return a Monsoon move or a UCI move string.
-  (first (monsoon:generate-moves position)))
-
-(defmethod monsoon:uci-go ((engine my-engine) params)
-  (declare (ignore params))
-  (values (pick-best-move (monsoon:uci-engine-position engine)) nil))
-```
+While searching, poll `uci-stop-requested-p` and return promptly when it
+holds. In a ponder search (the params carry the ponder flag) do not exit
+on time or mate: poll `uci-ponder-hit-p`, and when it holds switch to your
+timed logic, using `uci-movetime-budget` if you do not manage time
+yourself.
 
 ## Example usage
 

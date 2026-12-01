@@ -95,29 +95,43 @@ Legality is classified without making each move. `legality-context-fill` compute
 
 FEN parsing does not validate the resulting position. It trusts well-formed input.
 
-## UCI engine scaffold
+## UCI engine layer
 
-`uci-engine` is a CLOS base class that handles the full UCI wire protocol, leaving only the search logic to subclasses. The I/O loop (`uci-run`) reads lines from a stream, dispatches via `uci-handle-line`, and writes responses back. All line formatting and protocol state management is in the base class.
+`uci-engine` is a CLOS class that handles the full UCI wire protocol,
+leaving the search to a caller-provided function. The I/O loop (`uci-run`)
+reads lines, dispatches via `uci-handle-line`, and writes responses through
+the engine's output lock so the reader and a running search never interleave
+lines.
 
-Engine behaviour is customised by overriding generic functions:
+Customization is by initargs first: `:name`, `:author`, `:options`,
+`:search-function`, `:synchronous` and `:ponder-capable`. Every generic
+below has a default that reads the slot or does nothing, so subclasses
+override only what differs:
 
-| Generic | Default behaviour | Must override? |
-|---|---|---|
-| `uci-engine-name` | Returns `"Monsoon"` | Recommended |
-| `uci-engine-author` | Returns `"Unknown"` | Recommended |
-| `uci-engine-options` | Returns `nil` | Only if the engine has options |
-| `uci-new-game` | No-op | Only if game state needs resetting |
-| `uci-set-option` | Stores value in hash table | Only to handle options specially |
-| `uci-position-updated` | No-op | Only if incremental state must update |
-| `uci-go` | Signals an error | **Yes** |
-| `uci-stop` | No-op | Only for threaded engines |
-| `uci-ponderhit` | No-op | Only for engines that ponder |
-| `uci-ready` | No-op | Only for deferred initialisation |
-| `uci-quit` | No-op | Only if resources need releasing |
+| Generic | Default behaviour |
+|---|---|
+| `uci-engine-name` / `uci-engine-author` | Reads the `:name` / `:author` initarg |
+| `uci-engine-options` | Reads the `:options` initarg, plus the Ponder option when `:ponder-capable` |
+| `uci-new-game`, `uci-ready`, `uci-position-updated` | No-op hooks |
+| `uci-set-option` | Fires button `:on-press`; stores other values typed by their declared option type |
+| `uci-go` | Calls the `:search-function` as `(search engine position params)` |
+| `uci-stop` | Sets the stop flag; searches poll `uci-stop-requested-p` |
+| `uci-ponderhit` | Sets the ponder-hit flag; pondering searches poll `uci-ponder-hit-p` |
+| `uci-quit` | Requests a stop so a running search worker exits |
 
-`uci-go` is currently called synchronously by the I/O loop. This means `uci-stop` is invoked only after `uci-go` has already returned, so a single-threaded engine that blocks in `uci-go` will never see a stop signal mid-search. Engines that launch a background search thread should coordinate via a shared flag.
+`go` runs the search on a bordeaux-threads worker and returns immediately,
+so the reader loop stays live: `isready` is answered during a search and
+`stop` interrupts it. The worker sends the final info line and bestmove
+itself, and a search that errors still answers `bestmove 0000`. A second
+`go` while a live search runs is refused with an info string; if that
+search is already winding down after a superseded position (a ponder
+miss), the launch waits briefly for it. Pass `:synchronous t` for the
+inline mode the tests use.
 
-`uci-go` must return two values: the best move (a `move` struct, a UCI string, or `nil` for `0000`), and an optional ponder move or `nil`.
+The search returns `(values bestmove ponder info)`: a move object, a UCI
+string or nil for 0000; an optional ponder move; and an optional plist of
+`uci-send-info` fields the framework formats as the final info line before
+bestmove.
 
 ## Extending the library
 

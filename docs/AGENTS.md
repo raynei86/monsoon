@@ -2,7 +2,7 @@
 
 ## Project overview
 
-Monsoon is a Common Lisp chess library providing bitboard-based board representation, pseudo-legal and legal move generation, FEN parsing, and a full UCI engine protocol scaffold. The codebase targets SBCL 2.4.x and its dependency (`serapeum`) is resolved via quicklisp through Roswell.
+Monsoon is a Common Lisp chess library providing bitboard-based board representation, pseudo-legal and legal move generation, FEN parsing, and a complete UCI engine protocol layer (composition-first, async search on bordeaux-threads, pondering). The codebase targets SBCL 2.4.x and its dependencies (`serapeum`, `bordeaux-threads`) are resolved via quicklisp through Roswell.
 
 The library's guiding principle is **clarity and abstraction first, performance second**. When a choice must be made between the two, lean toward the more readable and well-abstracted solution. Performance is not ignored — `declaim inline`, precomputed attack tables, and typed array accesses appear throughout — but it must be justified by clarity of intent, not raw micro-optimisation instinct.
 
@@ -129,27 +129,33 @@ The `do-bitboard` macro (defined in `utils.lisp`) pops bits from a bitboard one 
 
 The `parse-ep-square` function interns the square string as a keyword and passes it through `sq`.
 
-### UCI scaffold (`uci.lisp`)
+### UCI layer (`uci.lisp`)
 
-`uci-engine` is a CLOS base class. Engine implementors subclass it and override the generic functions listed below. Only `uci-go` **must** be overridden; the rest have no-op defaults.
+`uci-engine` is a CLOS class; customize by initargs first (`:name`,
+`:author`, `:options`, `:search-function`, `:synchronous`,
+`:ponder-capable`) or by overriding the generics below. The
+`:search-function` is called as `(search engine position params)` and
+returns `(values bestmove ponder info)`.
 
 | Generic | Responsibility |
 |---|---|
-| `uci-engine-name` | Return engine name string |
-| `uci-engine-author` | Return author string |
-| `uci-engine-options` | Return list of `uci-option` structs |
+| `uci-engine-name` / `uci-engine-author` | id lines; read the initargs |
+| `uci-engine-options` | Option list; Ponder appended when `:ponder-capable` |
 | `uci-new-game` | Reset game-specific state |
-| `uci-set-option` | Handle `setoption`; default stores in hash table |
+| `uci-set-option` | Fire button `:on-press`; store values typed by option type |
 | `uci-position-updated` | Hook called after position is updated |
-| `uci-go` | Run search; return `(values bestmove ponder-or-nil)` |
-| `uci-stop` | Signal search to stop (for threaded engines) |
-| `uci-ponderhit` | Switch pondering search to timed |
+| `uci-go` | Default calls the `:search-function` |
+| `uci-stop` | Set the stop flag; searches poll `uci-stop-requested-p` |
+| `uci-ponderhit` | Set the ponder-hit flag; searches poll `uci-ponder-hit-p` |
 | `uci-ready` | Deferred init before `readyok` |
-| `uci-quit` | Tear down and release resources |
+| `uci-quit` | Request a stop; release extra resources |
 
-`uci-run` is the blocking I/O loop; pass a subclassed engine to it with optional `:input` / `:output` streams. `uci-handle-line` dispatches a single tokenised line and is exposed for testing command handling without starting a full loop.
-
-`uci-go` is currently called **synchronously**. Threaded engines must launch their search in `uci-go` and set a stop flag in `uci-stop`; `uci-stop` is called after `uci-go` has returned in the synchronous model, so threaded engines need their own coordination.
+`uci-run` is the blocking reader loop; `go` launches the search on a
+bordeaux-threads worker so `isready` and `stop` stay live during a search.
+The worker sends the final info line and bestmove itself. A second `go`
+while a live search runs is refused with an info string, unless the
+running search is winding down after a superseded position. Pass
+`:synchronous t` for the inline mode the tests use.
 
 ---
 
@@ -213,6 +219,7 @@ to generic, allocating arithmetic.
 | Library | Role |
 |---|---|
 | `serapeum` | `defconst`, `tokens` |
+| `bordeaux-threads` | Output locks and search worker threads |
 | `rove` | Test framework (test system only) |
 
 The package uses only `:cl`; `do-bitboard` and plain `loop` are the iteration idioms within `:monsoon`.
