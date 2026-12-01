@@ -1,5 +1,5 @@
 (defsystem "monsoon"
-  :version "1.0.0"
+  :version "1.1.0"
   :author "Lihui Zhang"
   :license "MIT"
   :depends-on ("serapeum" "bordeaux-threads")
