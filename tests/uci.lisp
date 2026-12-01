@@ -397,3 +397,42 @@ quit
         (declare (ignore result))
         (ok (has-line "info string UCI: isready" output))
         (ok (has-line "readyok" output))))))
+
+(deftest test-uci-composition
+  (testing "name, author, options and search come from initargs"
+    (let ((engine (make-instance 'uci-engine
+                                 :name "Foo"
+                                 :author "Bar"
+                                 :options (list (make-uci-option "Hash" :spin
+                                                                 :default 16 :min 1 :max 128))
+                                 :search-function
+                                 (lambda (engine position params)
+                                   (declare (ignore engine position params))
+                                   (values "d2d4" nil)))))
+      (multiple-value-bind (output result)
+          (handle-line engine "uci")
+        (declare (ignore result))
+        (ok (has-line "id name Foo" output))
+        (ok (has-line "id author Bar" output))
+        (ok (has-line "option name Hash type spin default 16 min 1 max 128" output))
+        (ok (has-line "uciok" output)))
+      (multiple-value-bind (output result)
+          (handle-line engine "go depth 1")
+        (declare (ignore result))
+        (ok (has-line "bestmove d2d4" output)))))
+  (testing "the search function receives engine, position and parameters"
+    (let* ((seen nil)
+           (engine (make-instance 'uci-engine
+                                  :search-function
+                                  (lambda (engine position params)
+                                    (setf seen (list engine position params))
+                                    (values "e2e4" nil)))))
+      (handle-line engine "position startpos moves e2e4 e7e5")
+      (handle-line engine "go depth 3")
+      (ok (eq engine (first seen)))
+      (ok (and (occupied-p (second seen) (sq :e5))
+               (eq :black (color-at (second seen) (sq :e5)))))
+      (ok (= 3 (uci-go-param-depth (third seen))))))
+  (testing "a bare engine without a search function still reports the gap"
+    (ok (signals-error
+         (handle-line (make-instance 'uci-engine) "go depth 1")))))

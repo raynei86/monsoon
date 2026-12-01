@@ -47,6 +47,7 @@
    #:uci-engine-name
    #:uci-engine-author
    #:uci-engine-options
+     #:uci-engine-search-function
    #:uci-new-game
    #:uci-set-option
    #:uci-position-updated

@@ -37,21 +37,33 @@
     :initform (make-hash-table :test #'equal))
    (debug
     :accessor uci-engine-debug
+    :initform nil)
+   (name
+    :initarg :name
+    :initform "Monsoon")
+   (author
+    :initarg :author
+    :initform "Unknown")
+   (options
+    :initarg :options
+    :initform nil)
+   (search-function
+    :accessor uci-engine-search-function
+    :initarg :search-function
     :initform nil)))
 
 (defgeneric uci-engine-name (engine)
   (:documentation "Return the engine name string sent in the UCI 'id name' response.
-Subclasses should override this to return their own engine name."))
+The default method reads the :name initarg slot; subclasses can still override."))
 
 (defgeneric uci-engine-author (engine)
   (:documentation "Return the author name string sent in the UCI 'id author' response.
-Subclasses should override this to return their own author name."))
+The default method reads the :author initarg slot; subclasses can still override."))
 
 (defgeneric uci-engine-options (engine)
   (:documentation "Return a list of UCI-OPTION structs describing the options this engine
 supports. These are sent to the GUI after the 'id' lines in response to the 'uci' command.
-The default implementation returns NIL (no options). Subclasses should override this to
-advertise their own options."))
+The default method reads the :options initarg slot; subclasses can still override."))
 
 (defgeneric uci-new-game (engine)
   (:documentation "Called when the GUI sends 'ucinewgame', indicating that a new game is
@@ -72,11 +84,11 @@ UCI-ENGINE-POSITION slot). This hook allows subclasses to react to position chan
 update incremental evaluators). The default implementation does nothing."))
 
 (defgeneric uci-go (engine parameters)
-  (:documentation "Called when the GUI sends a 'go' command. PARAMETERS is a UCI-GO-PARAMETERS
+    (:documentation "Called when the GUI sends a 'go' command. PARAMETERS is a UCI-GO-PARAMETERS
 struct whose slots hold the search constraints (depth, movetime, wtime/btime, etc.). The method
 must return two values: (1) the best move (a MOVE object, a UCI move string, or NIL to send
-'bestmove 0000'), and (2) an optional ponder move or NIL. Subclasses must override this; the
-default method signals an error."))
+'bestmove 0000'), and (2) an optional ponder move or NIL. The default method calls the engine's
+:search-function as (funcall search engine position parameters); override it or supply the slot."))
 
 (defgeneric uci-stop (engine)
   (:documentation "Called when the GUI sends 'stop', requesting that the engine stop searching
@@ -102,13 +114,13 @@ possible. UCI-RUN will stop reading input after this returns. Subclasses should 
 resources and terminate any background threads here. The default implementation does nothing."))
 
 (defmethod uci-engine-name ((engine uci-engine))
-  "Monsoon")
+  (slot-value engine 'name))
 
 (defmethod uci-engine-author ((engine uci-engine))
-  "Unknown")
+  (slot-value engine 'author))
 
 (defmethod uci-engine-options ((engine uci-engine))
-  nil)
+  (slot-value engine 'options))
 
 (defmethod uci-new-game ((engine uci-engine))
   nil)
@@ -122,8 +134,11 @@ resources and terminate any background threads here. The default implementation 
   nil)
 
 (defmethod uci-go ((engine uci-engine) parameters)
-  (declare (ignore parameters))
-  (error "UCI search not implemented for ~a." (class-of engine)))
+  (let ((search (uci-engine-search-function engine)))
+    (unless search
+      (error "No search function for ~a; pass :search-function or override uci-go."
+             (class-of engine)))
+    (funcall search engine (uci-engine-position engine) parameters)))
 
 (defmethod uci-stop ((engine uci-engine))
   nil)
