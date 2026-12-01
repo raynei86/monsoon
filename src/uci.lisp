@@ -6,13 +6,14 @@
   "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1")
 
 (defstruct (uci-option (:constructor make-uci-option
-                          (name type &key default min max vars)))
+                        (name type &key default min max vars on-press)))
   (name "" :type string)
   (type :string :type keyword)
   (default nil)
   (min nil)
   (max nil)
-  (vars nil))
+  (vars nil)
+  (on-press nil))
 
 (defstruct (uci-go-parameters (:conc-name uci-go-param-))
   searchmoves
@@ -71,11 +72,11 @@ starting. Engines should reset any game-specific state here (e.g. transposition 
 hash history). The default implementation does nothing."))
 
 (defgeneric uci-set-option (engine name value)
-  (:documentation "Called when the GUI sends 'setoption name NAME value VALUE'. NAME is the
-option name as a string (stored with downcased key); VALUE is the new value as a string, or
-NIL if no value was provided. The default implementation stores the value in the engine's
-option-values hash table keyed by the downcased name. Use UCI-GET-OPTION to retrieve stored
-values."))
+    (:documentation "Called when the GUI sends 'setoption name NAME value VALUE'. NAME is the
+option name as a string; VALUE is the new value as a string, or NIL if none was provided. The
+default method fires a declared button's on-press callback, coerces values of declared options
+to their type, and stores everything keyed by the downcased name; use UCI-OPTION-VALUE to read
+the typed current value with the declared default as fallback."))
 
 (defgeneric uci-position-updated (engine position)
   (:documentation "Called after the internal position has been updated by a 'position' command.
@@ -126,8 +127,21 @@ resources and terminate any background threads here. The default implementation 
   nil)
 
 (defmethod uci-set-option ((engine uci-engine) name value)
-  (setf (gethash (string-downcase name) (uci-engine-option-values engine)) value)
-  value)
+  ;; Default: buttons fire their on-press callback; declared options store the
+  ;; value coerced to their type; undeclared names store the raw string.
+  (let ((option (uci-find-option engine name)))
+    (cond ((and option (eq (uci-option-type option) :button))
+           (let ((on-press (uci-option-on-press option)))
+             (when on-press
+               (funcall on-press engine))))
+          (option
+           (setf (gethash (string-downcase name)
+                          (uci-engine-option-values engine))
+                 (uci-coerce-option-value option value)))
+          (t
+           (setf (gethash (string-downcase name)
+                          (uci-engine-option-values engine))
+                 value)))))
 
 (defmethod uci-position-updated ((engine uci-engine) position)
   (declare (ignore position))
@@ -168,6 +182,64 @@ resources and terminate any background threads here. The default implementation 
           (uci-option-min option)
           (uci-option-max option)
           (uci-option-vars option)))
+
+(defun uci-find-option (engine name)
+  "Return ENGINE's declared UCI-OPTION with the downcased NAME, or NIL."
+  (find-if (lambda (option)
+             (string= (string-downcase (uci-option-name option))
+                      (string-downcase name)))
+           (uci-engine-options engine)))
+
+(defun uci-coerce-option-value (option value)
+  "Coerce VALUE to the typed value of OPTION's declared UCI option type.
+Already-typed values pass through; wire strings are validated."
+  (ecase (uci-option-type option)
+    (:check
+     (cond ((eq value t) t)
+           ((null value) nil)
+           (t (let ((down (string-downcase (string value))))
+                (cond ((string= down "true") t)
+                      ((string= down "false") nil)
+                      (t (error "Invalid check value for ~a: ~a"
+                                (uci-option-name option) value)))))))
+    (:spin
+     (let ((number (if (integerp value)
+                       value
+                       (handler-case (parse-integer value)
+                         (error ()
+                           (error "Invalid spin value for ~a: ~a"
+                                  (uci-option-name option) value))))))
+       (when (and (uci-option-min option) (< number (uci-option-min option)))
+         (error "Value for ~a below minimum ~a: ~a"
+                (uci-option-name option) (uci-option-min option) number))
+       (when (and (uci-option-max option) (> number (uci-option-max option)))
+         (error "Value for ~a above maximum ~a: ~a"
+                (uci-option-name option) (uci-option-max option) number))
+       number))
+    (:combo
+     (let ((down (string-downcase (string value))))
+       (unless (member down (mapcar #'string-downcase (uci-option-vars option))
+                       :test #'string=)
+         (error "Invalid combo value for ~a: ~a"
+                (uci-option-name option) value))
+       (string value)))
+    (:string
+     (if (null value) "" (string value)))
+    (:button
+     (error "The button option ~a takes no value." (uci-option-name option)))))
+
+(defun uci-option-value (engine name)
+  "Return the typed current value of the engine's option NAME. Falls back to
+the option's declared default (coerced) when the GUI has not set a value."
+  (let* ((key (string-downcase name))
+         (option (uci-find-option engine key)))
+    (unless option
+      (error "Engine does not declare a ~a option." name))
+    (multiple-value-bind (stored present)
+        (gethash key (uci-engine-option-values engine))
+      (if present
+          stored
+          (uci-coerce-option-value option (uci-option-default option))))))
 
 (defun uci-square-string (square)
   (declare (type square square))

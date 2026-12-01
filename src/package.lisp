@@ -67,6 +67,8 @@
    #:uci-option-min
    #:uci-option-max
    #:uci-option-vars
+     #:uci-option-on-press
+     #:uci-option-value
    #:uci-go-parameters
    #:make-uci-go-parameters
    #:uci-go-param-searchmoves

@@ -436,3 +436,53 @@ quit
   (testing "a bare engine without a search function still reports the gap"
     (ok (signals-error
          (handle-line (make-instance 'uci-engine) "go depth 1")))))
+
+(deftest test-uci-typed-options
+  (testing "check options coerce at set time and default at read time"
+    (let ((engine (make-instance 'uci-engine
+                                 :options (list (make-uci-option "Nullmove" :check
+                                                                 :default "true")))))
+      (ok (eq t (uci-option-value engine "Nullmove")))
+      (handle-line engine "setoption name Nullmove value false")
+      (ok (null (uci-option-value engine "Nullmove")))
+      (ok (signals-error
+           (handle-line engine "setoption name Nullmove value junk")))))
+  (testing "spin options coerce, validate range and reject junk"
+    (let ((engine (make-instance 'uci-engine
+                                 :options (list (make-uci-option "Hash" :spin
+                                                                 :default 16 :min 1 :max 128)))))
+      (ok (= 16 (uci-option-value engine "Hash")))
+      (handle-line engine "setoption name Hash value 32")
+      (ok (= 32 (uci-option-value engine "Hash")))
+      (ok (signals-error
+           (handle-line engine "setoption name Hash value 200")))
+      (ok (signals-error
+           (handle-line engine "setoption name Hash value junk")))))
+  (testing "combo options validate against their vars, case-insensitively"
+    (let ((engine (make-instance
+                   'uci-engine
+                   :options (list (make-uci-option
+                                   "Style" :combo :default "Normal"
+                                   :vars '("Solid" "Normal" "Risky"))))))
+      (ok (string= "Normal" (uci-option-value engine "Style")))
+      (handle-line engine "setoption name Style value risky")
+      (ok (string= "risky" (uci-option-value engine "Style")))
+      (ok (signals-error
+           (handle-line engine "setoption name Style value Very Risky")))))
+  (testing "buttons fire their on-press callback and store nothing"
+    (let* ((pressed nil)
+           (engine (make-instance 'uci-engine
+                                  :options (list (make-uci-option
+                                                  "Clear Hash" :button
+                                                  :on-press (lambda (engine)
+                                                              (push engine pressed)))))))
+      (handle-line engine "setoption name Clear Hash")
+      (ok (and pressed (eq engine (first pressed))))
+      (ok (null (nth-value 1
+                           (gethash "clear hash"
+                                    (uci-engine-option-values engine)))))))
+  (testing "undeclared names keep raw storage; typed reads refuse them"
+    (let ((engine (make-instance 'uci-engine)))
+      (handle-line engine "setoption name Anything value 5")
+      (ok (string= "5" (gethash "anything" (uci-engine-option-values engine))))
+      (ok (signals-error (uci-option-value engine "Anything"))))))
