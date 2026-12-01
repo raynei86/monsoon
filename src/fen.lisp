@@ -60,5 +60,9 @@
             (pos-castling        pos) (parse-castling castling)
             (pos-ep-square       pos) (parse-ep-square ep)
             (pos-halfmove-clock  pos) (parse-integer  halfmove)
-            (pos-fullmove-number pos) (parse-integer  fullmove))
+            (pos-fullmove-number pos) (parse-integer  fullmove)
+            ;; From-scratch hash: replaces the incremental value that
+            ;; parse-placement's place-piece! calls accumulated, and
+            ;; folds in side, castling, and the ep file as well.
+            (pos-hash            pos) (compute-position-hash pos))
       pos)))

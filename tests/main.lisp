@@ -211,7 +211,8 @@
        (= (pos-castling a) (pos-castling b))
        (eql (pos-ep-square a) (pos-ep-square b))
        (= (monsoon::pos-halfmove-clock a) (monsoon::pos-halfmove-clock b))
-       (= (monsoon::pos-fullmove-number a) (monsoon::pos-fullmove-number b))))
+       (= (monsoon::pos-fullmove-number a) (monsoon::pos-fullmove-number b))
+       (= (monsoon::pos-hash a) (monsoon::pos-hash b))))
 
 (deftest test-make-unmake-round-trip
   (testing "do-move! then undo-move! restores the exact position"
@@ -223,10 +224,10 @@
         (dolist (move moves)
           (let ((pos (position-from-fen fen))
                 (before (position-from-fen fen)))
-            (multiple-value-bind (moving captured castling ep halfmove fullmove)
+            (multiple-value-bind (moving captured castling ep halfmove fullmove hash)
                 (monsoon::do-move! pos move)
               (ok (not (position= pos before)) "position changed after do-move!")
-              (monsoon::undo-move! pos move moving captured castling ep halfmove fullmove))
+              (monsoon::undo-move! pos move moving captured castling ep halfmove fullmove hash))
             (ok (position= pos before) "position restored after undo-move!")))))))
 
 (deftest test-magic-attack-equivalence

@@ -85,7 +85,9 @@
     (setf (aref (pos-boards position) colored-piece-code) (logior (aref (pos-boards position) colored-piece-code) mask)
           (aref (pos-by-color position) color)            (logior (aref (pos-by-color position) color) mask)
           ;; Update the occupancy bitboard (combined White + Black)
-          (pos-occupied-squares position)                        (logior (pos-occupied-squares position) mask)))
+          (pos-occupied-squares position)                        (logior (pos-occupied-squares position) mask)
+          ;; XOR the piece's Zobrist key into the hash.
+          (pos-hash position)                                  (logxor (pos-hash position) (zobrist-piece-key colored-piece-code square))))
   position)
 
 (defun remove-piece! (position square colored-piece-code)
@@ -96,8 +98,42 @@
     (setf (aref (pos-boards position) colored-piece-code) (logandc2 (aref (pos-boards position) colored-piece-code) mask)
           (aref (pos-by-color position) color)            (logandc2 (aref (pos-by-color position) color) mask)
           ;; Update the occupancy bitboard (combined White + Black)
-          (pos-occupied-squares position)                        (logandc2 (pos-occupied-squares position) mask)))
+          (pos-occupied-squares position)                        (logandc2 (pos-occupied-squares position) mask)
+          ;; XOR the piece's Zobrist key out of the hash.
+          (pos-hash position)                                  (logxor (pos-hash position) (zobrist-piece-key colored-piece-code square))))
   position)
+
+(defun ep-capture-possible-p (position ep-square)
+  "Return true when the side to move has a pawn attacking EP-SQUARE.
+The ep file is hashed only in that case, so a position whose double
+push cannot be captured en passant hashes identically to the same
+position without the ep square."
+  (declare (type position position) (type square ep-square))
+  (let* ((side   (pos-side-to-move position))
+         (params (side-params side))
+         (pawns  (aref (pos-boards position)
+                       (colored-piece-index :pawn side))))
+    (logtest (ash 1 ep-square)
+             (logior (ash (logand pawns +not-file-h+) (side-cap-e-shift params))
+                     (ash (logand pawns +not-file-a+) (side-cap-w-shift params))))))
+
+(defun compute-position-hash (position)
+  "The Zobrist hash of POSITION computed from scratch: every piece key,
+the side key when Black is to move, the castling-rights key, and the
+ep-file key when an en-passant capture is actually possible. The
+incremental updates in place-piece!, remove-piece! and do-move! keep
+pos-hash equal to this fold."
+  (let ((hash (zobrist-castling-key (pos-castling position))))
+    (when (eq :black (pos-side-to-move position))
+      (setf hash (logxor hash (zobrist-side-key))))
+    (let ((boards (pos-boards position)))
+      (dotimes (cpc 12)
+        (do-bitboard (square (aref boards cpc))
+          (setf hash (logxor hash (zobrist-piece-key cpc square))))))
+    (let ((ep (pos-ep-square position)))
+      (when (and ep (ep-capture-possible-p position ep))
+        (setf hash (logxor hash (zobrist-ep-file-key (file-of ep))))))
+    hash))
 
 (defmacro with-position ((side occupied friendly enemy) position &body body)
   "Binds some necessary information about the position"
@@ -131,13 +167,19 @@
 (defun do-move! (position move)
   "Apply MOVE to POSITION in place.
    Returns (values MOVING-CPC CAPTURED-CPC OLD-CASTLING OLD-EP OLD-HALFMOVE
-   OLD-FULLMOVE), the values UNDO-MOVE! needs to restore POSITION."
+   OLD-FULLMOVE OLD-HASH), the values UNDO-MOVE! needs to restore POSITION."
   (let* ((side (pos-side-to-move position))
          (opp (opponent side))
          (old-castling (pos-castling position))
          (old-ep (pos-ep-square position))
          (old-halfmove (pos-halfmove-clock position))
-         (old-fullmove (pos-fullmove-number position)))
+         (old-fullmove (pos-fullmove-number position))
+         (old-hash (pos-hash position))
+         ;; The old ep file was hashed only when a capture was actually
+         ;; possible in the old position; capture the key before any
+         ;; mutation so undo stays a plain restore.
+         (old-ep-key (when (and old-ep (ep-capture-possible-p position old-ep))
+                       (zobrist-ep-file-key (file-of old-ep)))))
     (with-move (from to promotion flags) move
       (let ((captured-cpc
               (when (logtest flags +move-flag-capture+)
@@ -172,11 +214,17 @@
           (setf (pos-ep-square position)
                 (when (logtest flags +move-flag-double+)
                   (+ to (side-pawn-back-shift (side-params side)))))
-          ;; Update castling rights.
-          (setf (pos-castling position)
-                (logand old-castling
-                        (logand (aref +castling-rights-mask+ from)
-                                (aref +castling-rights-mask+ to))))
+          ;; Update castling rights; when they change, swap the
+          ;; castling keys in the hash.
+          (let ((new-castling (logand old-castling
+                                      (logand (aref +castling-rights-mask+ from)
+                                              (aref +castling-rights-mask+ to)))))
+            (setf (pos-castling position) new-castling)
+            (unless (= new-castling old-castling)
+              (setf (pos-hash position)
+                    (logxor (pos-hash position)
+                            (zobrist-castling-key old-castling)
+                            (zobrist-castling-key new-castling)))))
           ;; Halfmove clock: reset on pawn move or capture, otherwise increment.
           (setf (pos-halfmove-clock position)
                 (if (or (eq :pawn (colored-piece-code-piece moving-cpc))
@@ -188,11 +236,22 @@
             (incf (pos-fullmove-number position)))
           ;; Flip the side to move.
           (setf (pos-side-to-move position) opp)
+          ;; Zobrist deltas: the side key flips every move, the old ep
+          ;; key leaves when it was folded in, and the new ep file is
+          ;; hashed only when an en-passant capture is now possible.
+          (setf (pos-hash position) (logxor (pos-hash position) (zobrist-side-key)))
+          (when old-ep-key
+            (setf (pos-hash position) (logxor (pos-hash position) old-ep-key)))
+          (let ((new-ep (pos-ep-square position)))
+            (when (and new-ep (ep-capture-possible-p position new-ep))
+              (setf (pos-hash position)
+                    (logxor (pos-hash position)
+                            (zobrist-ep-file-key (file-of new-ep))))))
           (values moving-cpc captured-cpc old-castling old-ep
-                  old-halfmove old-fullmove))))))
+                  old-halfmove old-fullmove old-hash))))))
 
 (defun undo-move! (position move moving-cpc captured-cpc
-                   old-castling old-ep old-halfmove old-fullmove)
+                   old-castling old-ep old-halfmove old-fullmove old-hash)
   "Reverse the effect of DO-MOVE! on POSITION."
   (let ((side (colored-piece-code-color moving-cpc)))
     (with-move (from to promotion flags) move
@@ -225,6 +284,10 @@
             (pos-ep-square position) old-ep
             (pos-halfmove-clock position) old-halfmove
             (pos-fullmove-number position) old-fullmove
+            ;; undo-move!'s place-piece!/remove-piece! calls already
+            ;; reversed the piece keys; the saved hash covers side,
+            ;; castling, and the ep file.
+            (pos-hash position) old-hash
             (pos-side-to-move position) side))))
 
 (defmacro with-move-applied ((position move) &body body)
@@ -236,13 +299,14 @@
         (castling (gensym "CASTLING-"))
         (ep (gensym "EP-"))
         (halfmove (gensym "HALFMOVE-"))
-        (fullmove (gensym "FULLMOVE-")))
+        (fullmove (gensym "FULLMOVE-"))
+        (hash (gensym "HASH-")))
     `(let ((,m ,move))
-       (multiple-value-bind (,moving ,captured ,castling ,ep ,halfmove ,fullmove)
+       (multiple-value-bind (,moving ,captured ,castling ,ep ,halfmove ,fullmove ,hash)
            (do-move! ,position ,m)
          (unwind-protect
               (progn ,@body)
-           (undo-move! ,position ,m ,moving ,captured ,castling ,ep ,halfmove ,fullmove))))))
+           (undo-move! ,position ,m ,moving ,captured ,castling ,ep ,halfmove ,fullmove ,hash))))))
 
 (defun do-move (position move)
   "Apply MOVE to POSITION and return the resulting position (a fresh copy)."

@@ -8,7 +8,7 @@
                 ((:file "package")
                  (:file "types")
                  (:file "hash" :depends-on ("types"))
-                 (:file "position" :depends-on ("types" "hash"))
+                 (:file "position" :depends-on ("types" "hash" "utils"))
                  (:file "utils" :depends-on ("types"))
                  (:file "attacks" :depends-on ("types" "position" "utils"))
                  (:file "movegen" :depends-on ("types" "position" "utils" "attacks"))
