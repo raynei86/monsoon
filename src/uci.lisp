@@ -67,6 +67,13 @@
     :initform nil)
    (search-thread
     :accessor uci-engine-search-thread
+    :initform nil)
+   (ponder-capable
+    :accessor uci-engine-ponder-capable
+    :initarg :ponder-capable
+    :initform nil)
+   (ponder-hit-flag
+    :accessor uci-engine-ponder-hit-flag
     :initform nil)))
 
 (defgeneric uci-engine-name (engine)
@@ -116,10 +123,10 @@ stop flag under its lock; a running search polls it with UCI-STOP-REQUESTED-P an
 return promptly so the framework can send the final info and bestmove."))
 
 (defgeneric uci-ponderhit (engine)
-  (:documentation "Called when the GUI sends 'ponderhit', indicating that the position being
-pondered has actually occurred on the board. The engine should switch from pondering mode to
-normal timed search. Because UCI-GO is currently called synchronously, this hook is invoked
-only after UCI-GO has already returned. The default implementation does nothing."))
+    (:documentation "Called when the GUI sends 'ponderhit': the position being pondered has
+actually occurred on the board. The default method sets the engine's ponder-hit flag
+under its lock; a pondering search polls it with UCI-PONDER-HIT-P and should switch
+from pondering to its normal timed logic."))
 
 (defgeneric uci-ready (engine)
   (:documentation "Called just before 'readyok' is sent in response to an 'isready' command.
@@ -138,7 +145,9 @@ stop so a running search worker exits; subclasses should release additional reso
   (slot-value engine 'author))
 
 (defmethod uci-engine-options ((engine uci-engine))
-  (slot-value engine 'options))
+  (append (slot-value engine 'options)
+          (when (uci-engine-ponder-capable engine)
+            (list (make-uci-option "Ponder" :check :default "false")))))
 
 (defmethod uci-new-game ((engine uci-engine))
   nil)
@@ -177,7 +186,9 @@ stop so a running search worker exits; subclasses should release additional reso
     nil))
 
 (defmethod uci-ponderhit ((engine uci-engine))
-  nil)
+  (with-lock-held ((uci-engine-output-lock engine))
+    (setf (uci-engine-ponder-hit-flag engine) t)
+    nil))
 
 (defmethod uci-ready ((engine uci-engine))
   nil)
@@ -563,38 +574,57 @@ function should poll this periodically and return promptly when it holds."
     (and (uci-engine-search-thread engine)
          (thread-alive-p (uci-engine-search-thread engine)))))
 
+(defun uci-ponder-hit-p (engine)
+  "True after the GUI sends 'ponderhit' during a pondering search. The
+search should poll this and switch to its normal timed logic, stopping
+when its time budget or UCI-STOP-REQUESTED-P says so."
+  (with-lock-held ((uci-engine-output-lock engine))
+    (uci-engine-ponder-hit-flag engine)))
+
 (defun uci-launch-search (engine params)
   "Start ENGINE's search on a worker thread; the worker sends the final info
-line and 'bestmove' itself. A 'go' arriving while a search runs is refused
-with an info string (the spec forbids this sequence). The stop flag is reset
-first so UCI-STOP-REQUESTED-P starts clear. Position and setoption commands
-arriving mid-search (also forbidden by the spec) update the engine for the
-next go without disturbing the running search."
-  (let ((busy nil))
-    (with-lock-held ((uci-engine-output-lock engine))
-      (setf busy (and (uci-engine-search-thread engine)
-                      (thread-alive-p (uci-engine-search-thread engine))))
-      (unless busy
-        (setf (uci-engine-stop-flag engine) nil)
-        (setf (uci-engine-search-thread engine)
-              (make-thread
-               (lambda ()
-                 (multiple-value-bind (bestmove ponder info)
-                     (handler-case (uci-go engine params)
-                       (error (condition)
-                         (uci-write-line
-                          engine
-                          (format nil "info string UCI error: ~a" condition))
-                         (values nil nil nil)))
-                   (when info
-                     (uci-write-line engine (apply #'uci-info-line info)))
-                   (uci-send-bestmove engine bestmove ponder))
-                 (with-lock-held ((uci-engine-output-lock engine))
-                   (setf (uci-engine-search-thread engine) nil)))
-               :name "uci-search"))))
-    (when busy
-      (uci-write-line engine
-                      "info string go ignored: a search is already running"))))
+line and 'bestmove' itself. A 'go' arriving while a live search runs is
+refused with an info string (the spec forbids this sequence); when the
+running search is already winding down because a new position superseded
+it, the launch waits briefly so the new go can start. The stop and
+ponder-hit flags are reset first. Position and setoption commands
+arriving mid-search (also forbidden by the spec) update the engine for
+the next go."
+  (labels ((launch ()
+             (with-lock-held ((uci-engine-output-lock engine))
+               (unless (and (uci-engine-search-thread engine)
+                            (thread-alive-p (uci-engine-search-thread engine)))
+                 (setf (uci-engine-stop-flag engine) nil)
+                 (setf (uci-engine-ponder-hit-flag engine) nil)
+                 (setf (uci-engine-search-thread engine)
+                       (make-thread
+                        (lambda ()
+                          (multiple-value-bind (bestmove ponder info)
+                              (handler-case (uci-go engine params)
+                                (error (condition)
+                                  (uci-write-line
+                                   engine
+                                   (format nil "info string UCI error: ~a" condition))
+                                  (values nil nil nil)))
+                            (when info
+                              (uci-write-line engine (apply #'uci-info-line info)))
+                            (uci-send-bestmove engine bestmove ponder))
+                          (with-lock-held ((uci-engine-output-lock engine))
+                            (setf (uci-engine-search-thread engine) nil)))
+                        :name "uci-search"))
+                 t))))
+    (or (launch)
+        (when (uci-stop-requested-p engine)
+          ;; The running search was superseded by a new position; give the
+          ;; stale worker a moment to finish so this go can start.
+          (loop repeat 400
+                until (null (uci-engine-searching-p engine))
+                do (sleep 0.005))
+          (launch))
+        (progn
+          (uci-write-line engine
+                          "info string go ignored: a search is already running")
+          nil))))
 
 (defun uci-handle-line (engine line &key (output *standard-output*))
   (when (uci-engine-debug engine)
@@ -615,8 +645,12 @@ next go without disturbing the running search."
            (uci-new-game engine))
           ((string= command "setoption")
            (uci-parse-setoption engine tokens))
-          ((string= command "position")
-           (uci-parse-position engine tokens))
+            ((string= command "position")
+             ;; A search can only still be running here after a ponder miss;
+             ;; its position is now stale, so ask it to wind down.
+             (when (uci-engine-searching-p engine)
+               (uci-stop engine))
+             (uci-parse-position engine tokens))
             ((string= command "go")
              (let ((params (uci-parse-go engine tokens)))
                (if (uci-engine-synchronous engine)

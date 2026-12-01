@@ -605,3 +605,69 @@ quit
         (ok (search "info string UCI error: search exploded" output
                     :test #'char=))
         (ok (has-line "bestmove 0000" output))))))
+
+(deftest test-uci-ponder
+  (testing "capable engines advertise the Ponder option; others do not"
+    (multiple-value-bind (output result)
+        (handle-line (make-instance 'uci-engine :ponder-capable t) "uci")
+      (declare (ignore result))
+      (ok (has-line "option name Ponder type check default false" output)))
+    (multiple-value-bind (output result)
+        (handle-line (make-instance 'uci-engine) "uci")
+      (declare (ignore result))
+      (ok (not (search "option name Ponder" output :test #'char=)))))
+  (testing "a pondering search runs until ponderhit and then until stop"
+    (let* ((out (make-string-output-stream))
+           (trace '())
+           (engine (make-instance
+                    'uci-engine
+                    :synchronous nil
+                    :search-function
+                    (lambda (engine position params)
+                      (declare (ignore position params))
+                      (push :started trace)
+                      (loop until (or (uci-ponder-hit-p engine)
+                                       (uci-stop-requested-p engine))
+                            do (sleep 0.005))
+                      (push (if (uci-ponder-hit-p engine)
+                                :switched-to-timed
+                                :stopped-in-ponder)
+                            trace)
+                      (loop until (uci-stop-requested-p engine)
+                            do (sleep 0.005))
+                      (values "e2e4" "e7e5")))))
+      (uci-handle-line engine "go ponder wtime 100" :output out)
+      (sleep 0.05)
+      (ok (monsoon::uci-engine-searching-p engine))
+      (uci-handle-line engine "ponderhit" :output out)
+      (sleep 0.05)
+      (ok (monsoon::uci-engine-searching-p engine))
+      (uci-handle-line engine "stop" :output out)
+      (loop for i below 2000
+            until (null (monsoon::uci-engine-searching-p engine))
+            do (sleep 0.005))
+      (ok (eq :switched-to-timed (first trace)))
+      (let ((output (get-output-stream-string out)))
+        (ok (has-line "bestmove e2e4 ponder e7e5" output)))))
+  (testing "a position superseding a ponder lets the next go start"
+    (let* ((out (make-string-output-stream))
+           (engine (make-instance
+                    'uci-engine
+                    :synchronous nil
+                    :search-function
+                    (lambda (engine position params)
+                        (declare (ignore params))
+                      (if (occupied-p position (sq :e4))
+                          (values "d2d4" nil)
+                          (loop until (uci-stop-requested-p engine)
+                                do (sleep 0.005)))))))
+      (uci-handle-line engine "go ponder" :output out)
+      (sleep 0.05)
+      (uci-handle-line engine "position startpos moves e2e4" :output out)
+      (uci-handle-line engine "go movetime 40" :output out)
+      (loop for i below 2000
+            until (null (monsoon::uci-engine-searching-p engine))
+            do (sleep 0.005))
+      (let ((output (get-output-stream-string out)))
+        (ok (has-line "bestmove d2d4" output))
+        (ok (not (search "go ignored" output :test #'char=)))))))

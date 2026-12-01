@@ -53,6 +53,7 @@
      #:uci-engine-output
      #:uci-send-info
      #:uci-stop-requested-p
+     #:uci-ponder-hit-p
    #:uci-new-game
    #:uci-set-option
    #:uci-position-updated
