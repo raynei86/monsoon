@@ -7,7 +7,8 @@
                 :components
                 ((:file "package")
                  (:file "types")
-                 (:file "position" :depends-on ("types"))
+                 (:file "hash" :depends-on ("types"))
+                 (:file "position" :depends-on ("types" "hash"))
                  (:file "utils" :depends-on ("types"))
                  (:file "attacks" :depends-on ("types" "position" "utils"))
                  (:file "movegen" :depends-on ("types" "position" "utils" "attacks"))
@@ -24,6 +25,7 @@
   :components ((:module "tests"
                 :components
                 ((:file "main")
+                 (:file "zobrist")
                  (:file "uci"))))
   :description "Test system for monsoon"
   :perform (test-op (op c) (symbol-call :rove :run c)))
