@@ -359,3 +359,41 @@ quit
                  (uci-run engine :input in :output out)))))
         (ok (search "info string UCI error" output :test #'char=))
         (ok (has-line "readyok" output))))))
+
+(deftest test-uci-spec-leniency
+  (testing "unknown go tokens are ignored and parsing continues"
+    (let ((engine (make-instance 'stub-engine)))
+      (handle-line engine "go bogus depth 3")
+      (let ((params (stub-last-params engine)))
+        (ok params)
+        (ok (= 3 (uci-go-param-depth params)))))
+    (let ((engine (make-instance 'stub-engine)))
+      (handle-line engine "go bogus 12 movetime 40")
+      (ok (= 40 (uci-go-param-movetime (stub-last-params engine))))))
+  (testing "short FENs are accepted with clock defaults"
+    (let ((engine (make-instance 'uci-engine)))
+      (handle-line engine
+                   "position fen rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - moves e2e4")
+      (let ((position (uci-engine-position engine)))
+        (ok (and (occupied-p position (sq :e4))
+                 (eq :white (color-at position (sq :e4)))))
+        (ok (= 0 (monsoon::pos-halfmove-clock position)))
+        (ok (= 1 (monsoon::pos-fullmove-number position)))))
+    (let ((engine (make-instance 'uci-engine)))
+      (handle-line engine
+                   "position fen r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 7")
+      (let ((position (uci-engine-position engine)))
+        (ok (= 7 (monsoon::pos-halfmove-clock position)))
+        (ok (= 1 (monsoon::pos-fullmove-number position))))))
+  (testing "debug mode echoes received commands as info string"
+    (let ((engine (make-instance 'uci-engine)))
+      (multiple-value-bind (output result)
+          (handle-line engine "isready")
+        (declare (ignore result))
+        (ok (not (search "info string" output :test #'char=))))
+      (handle-line engine "debug on")
+      (multiple-value-bind (output result)
+          (handle-line engine "isready")
+        (declare (ignore result))
+        (ok (has-line "info string UCI: isready" output))
+        (ok (has-line "readyok" output))))))

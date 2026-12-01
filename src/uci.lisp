@@ -272,17 +272,28 @@ resources and terminate any background threads here. The default implementation 
         ((string= (string-downcase (first cursor)) "startpos")
          (setf pos (position-from-fen +uci-startpos-fen+))
          (setf cursor (rest cursor)))
-        ((string= (string-downcase (first cursor)) "fen")
-         (setf cursor (rest cursor))
-         (when (< (length cursor) 6)
-           (error "position fen requires a complete FEN string with six fields."))
-         (let* ((fen-fields (subseq cursor 0 6))
-                (rest (nthcdr 6 cursor)))
-           (when (and rest
-                      (not (string= (string-downcase (first rest)) "moves")))
-             (error "Unexpected token after FEN: ~a." (first rest)))
-           (setf pos (position-from-fen (uci-join-tokens fen-fields)))
-           (setf cursor rest)))
+          ((string= (string-downcase (first cursor)) "fen")
+           (setf cursor (rest cursor))
+           (when (null cursor)
+             (error "position fen requires a FEN string."))
+           ;; Accept 4-6 FEN fields; missing clock fields default to 0 and 1.
+           (let ((fen-tokens '()))
+             (loop for token in cursor
+                   for index from 0
+                   while (and (< index 6)
+                              (not (string= (string-downcase token) "moves")))
+                   do (push token fen-tokens))
+             (setf fen-tokens (nreverse fen-tokens))
+             (unless (>= (length fen-tokens) 4)
+               (error "position fen requires at least the first four FEN fields."))
+             (setf pos (position-from-fen
+                        (uci-join-tokens
+                         (append fen-tokens
+                                   (nthcdr (- (length fen-tokens) 4) '("0" "1"))))))
+             (setf cursor (nthcdr (length fen-tokens) cursor))
+             (when (and cursor
+                        (not (string= (string-downcase (first cursor)) "moves")))
+               (error "Unexpected token after FEN: ~a." (first cursor)))))
         (t
          (error "Unknown position specifier: ~a" (first cursor))))
       (when cursor
@@ -357,8 +368,9 @@ resources and terminate any background threads here. The default implementation 
           ((string= token "infinite")
            (setf (uci-go-param-infinite params) t)
            (setf cursor (rest cursor)))
-          (t
-           (error "Unknown go parameter: ~a" token)))))
+            (t
+             ;; Unknown tokens are ignored per the spec; keep parsing the line.
+             (setf cursor (rest cursor))))))
     params))
 
 (defun uci-write-line (stream line)
@@ -384,6 +396,9 @@ resources and terminate any background threads here. The default implementation 
                         (format nil "bestmove ~a" bestmove-string)))))
 
 (defun uci-handle-line (engine line &key (output *standard-output*))
+  (when (uci-engine-debug engine)
+    ;; Debug mode: report received commands via info string, per the spec.
+    (uci-write-line output (format nil "info string UCI: ~a" line)))
   (let ((tokens (tokens line)))
     (when tokens
       (let ((command (string-downcase (first tokens))))
