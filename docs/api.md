@@ -38,7 +38,12 @@ seen in `src/types.lisp`.
 - `pos-side-to-move` — `:white` or `:black`.
 - `pos-castling` — castling rights bitmask.
 - `pos-ep-square` — en passant square or `NIL`.
-- `pos-hash` — hash key (placeholder; Zobrist not implemented).
+- `pos-hash` — the Zobrist hash of the position, maintained incrementally by
+  `place-piece!`/`remove-piece!` and `do-move!` (which returns the previous
+  hash as a seventh value for `undo-move!` to restore); `position-from-fen`
+  sets it from `compute-position-hash`. Equal positions hash equal, and
+  positions differing only in an en-passant square that cannot be captured
+  hash identically. `copy-position` carries the hash.
 
 ## Position queries
 

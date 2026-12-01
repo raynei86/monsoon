@@ -16,6 +16,7 @@ src/
   package.lisp       — single package :monsoon with all exports
   types.lisp         — squares, bitboards, pieces, colors, castling rights and
                        geometry, per-side parameters, packed move type
+  hash.lisp          — Zobrist key table seeded from a fixed constant
   position.lisp      — position struct, board mutation, make/unmake, position macros
   utils.lisp         — bitboard helpers (lsb, msb) and the do-bitboard macro
   attacks.lisp       — attack tables, ray math, attacked squares, checks, pins
@@ -98,6 +99,8 @@ The `position` struct is the central data type. It carries three redundant-but-c
 **All board mutations go through `place-piece!` and `remove-piece!`**, which keep all three views in sync. Never touch individual array slots directly outside these two functions. Both are declared `inline`.
 
 `do-move` is the public way to apply a move: it copies the position first, so its input is never mutated. For hot paths (perft, search), `do-move!` applies a move destructively and returns the values `undo-move!` needs to restore it, and the `with-move-applied` macro wraps apply/body/undo so a single position object can be reused instead of copied per move.
+
+`pos-hash` holds the Zobrist hash of the position, maintained incrementally: the piece keys come from `place-piece!`/`remove-piece!`, and `do-move!` XORs the side key, the castling delta when rights change, and the ep-file key when a capture is actually possible, returning the previous hash as a seventh value that `undo-move!` restores. `position-from-fen` anchors the value with `compute-position-hash`, the from-scratch fold. Positions that differ only in an un-capturable en-passant square hash identically.
 
 `with-position` is a convenience macro that binds `side`, `occupied`, `friendly`, and `enemy` from a position in one go. Use it at the top of move-generation functions rather than repeatedly accessing slots.
 
@@ -209,8 +212,6 @@ to generic, allocating arithmetic.
 **Adding a new piece or move type:** Define any new bitboard constants in `types.lisp`. Add generation logic in `movegen.lisp` following the pattern of the existing per-piece functions. Wire it into `generate-moves`. Add `+move-flag-*` constants in `types.lisp` if new flag bits are needed; the flags field is `(unsigned-byte 5)` so five bits are currently available. Per-color movement knowledge belongs in the `side-parameters` table; do not add a new `(if (eq side :white) …)` dispatch.
 
 **Implementing a search engine:** Subclass `uci-engine`, override `uci-go` to run search and return a move, and optionally override the lifecycle hooks. `generate-legal-moves` is your starting point for enumerating moves. Do not modify the base class to add engine-specific state; keep it in the subclass.
-
-**Adding Zobrist hashing:** The `pos-hash` slot exists in `position` and is initialised to 0. Hashing is not yet implemented. The natural place to add it is in `place-piece!` and `remove-piece!` (XOR in/out the relevant Zobrist key), with the key table defined in `types.lisp` or a new `src/hash.lisp` component added to the `.asd`.
 
 ---
 

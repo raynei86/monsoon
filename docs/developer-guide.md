@@ -10,9 +10,10 @@ src/
   package.lisp       — single package :monsoon with all exports
   types.lisp         — squares, bitboards, pieces, colors, castling rights and
                        geometry, per-side parameters, packed move type
+  hash.lisp          — Zobrist key table and the from-scratch hash fold
   position.lisp      — position struct, board mutation, make/unmake, position macros
   utils.lisp         — bitboard helpers (lsb, msb) and the do-bitboard macro
-attacks.lisp       — attack tables, ray math, magic bitboards, attacked squares, checks, pins
+  attacks.lisp       — attack tables, ray math, magic bitboards, attacked squares, checks, pins
   movegen.lisp       — move generation, legality classification, perft
   fen.lisp           — FEN string parsing → position
   uci.lisp           — UCI protocol engine base class and I/O loop
@@ -133,13 +134,19 @@ string or nil for 0000; an optional ponder move; and an optional plist of
 `uci-send-info` fields the framework formats as the final info line before
 bestmove.
 
+## Zobrist hashing
+
+`src/hash.lisp` builds the 793-key table at load time: 768 piece keys addressed as `cpc*64 + square`, a side key, 16 castling-rights keys, and 8 ep-file keys. A xoshiro256** generator seeded through splitmix64 from the fixed constant `+zobrist-seed+` (#x6D6F6E736F6F6E21) fills it, so every image derives the identical keys and the implementation's random state is never touched. Keys are masked to 62 bits, keeping every XOR chain a positive fixnum so hash maintenance never conses. Golden tests pin the seed state, the first generator outputs, spread table entries, and the full rederivation order, so any rekeying breaks loudly.
+
+`pos-hash` equals the fold of every piece key, the side key when Black is to move, the castling-rights key, and the ep-file key when an en-passant capture is actually possible. `compute-position-hash` performs that fold from scratch, and `position-from-fen` ends with it. Incrementally, `place-piece!` and `remove-piece!` XOR the piece keys in and out — they already cover every board mutation — and `do-move!` XORs the side key, swaps the castling keys when rights change, takes the old ep key out and folds the new one in, and returns the previous hash as a seventh value that `undo-move!` restores. `with-move-applied` threads that value with the other undo values, and `copy-position` carries it.
+
+The ep file is hashed only while a pawn of the side to move could actually capture it: `ep-capture-possible-p` shifts the side-to-move pawn board by the side's own capture shifts under the movegen file guards. Positions that differ only in an un-capturable ep square therefore hash identically, which is what repetition detection and transposition tables want. No consumer reads `pos-hash` yet; the maintained hash is the primitive for both.
+
 ## Extending the library
 
 **Adding a new move flag:** the `flags` slot of `move` is `(unsigned-byte 5)`, so five bits are available. Define a new `+move-flag-*` constant in `types.lisp`, handle it in `do-move`, and emit it from the appropriate generator.
 
 **Implementing a search engine:** subclass `uci-engine` and override `uci-go`. `generate-legal-moves` is the starting point for enumerating candidates. Keep all engine-specific state in the subclass slots.
-
-**Adding Zobrist hashing:** the `pos-hash` slot exists in `position` and is initialised to 0 but is not yet maintained. The natural integration point is `place-piece!` and `remove-piece!`, which are called for every board mutation — XOR the relevant Zobrist key in or out there. The key table would live in `types.lisp` or a new `src/hash.lisp` component added to the `.asd`.
 
 ## Dependencies
 

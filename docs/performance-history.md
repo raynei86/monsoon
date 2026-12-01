@@ -294,6 +294,40 @@ is not a regression; the repo's battery uses the b4-rook variant.
 Handling en-prise kings would be a legality-domain change, out of scope
 here.
 
+## Zobrist hashing (measured 2026-12-01)
+
+`pos-hash` is now maintained on every mutation: `place-piece!`/`remove-piece!`
+XOR the piece keys, and `do-move!` XORs the side key plus the castling and
+ep-file deltas, returning the previous hash for `undo-move!` to restore.
+`position-from-fen` anchors the value with `compute-position-hash`, the
+from-scratch fold. Landed as two commits — `c294cd6` (seeded key table, no
+behavior change) and `d4a9ab3` (maintenance) — with a gate battery that walks
+every legal move comparing the incremental hash against the oracle: 0
+mismatches (startpos depth 3, Kiwipete depth 2, plus the promotion and ep
+battery), undo restoring the exact hash, and transposition equality verified
+both move orders.
+
+Measured against the parent `c294cd6` with the paired protocol (fresh image
+per arm, FASL cache cleared, full GC before each of 5 timed runs, min
+reported):
+
+| Benchmark | Parent (`c294cd6`) | Zobrist (`d4a9ab3`) |
+|---|---|---|
+| startpos perft 4, pair 1 (parent first) | 23.0 ms | 20.0 ms |
+| startpos perft 4, pair 2 (child first) | 18.0 ms | 16.0 ms |
+| startpos perft 6 (one pair) | 11.695 s | 10.651 s |
+| bytes consed, perft 4 | 294,864 B | 294,864 B |
+| bytes consed, perft 6 | 166,845,776 B | 166,845,776 B |
+
+Allocation is byte-identical on both sides and deterministic across runs
+(1.49 B/node at depth 4, 1.40 B/node at depth 6): the keys are masked to 62
+bits so the XOR chains stay fixnums and maintenance conses nothing. On timing
+the child won every pairing, but the parent's own depth-4 minima spread
+18.0-23.0 ms between its two invocations, so process-to-process variance
+dominates and no measurable cost is attributable to the hashing. The
+acceptance criterion — min-time regression within 5 percent with bytes per
+node unchanged — holds.
+
 ## Cross-library reference: `queen.lisp`
 
 [queen.lisp](https://github.com/mishoo/queen.lisp) (Mihai Bazon, MIT) is an 0x88 mailbox chess library with legal move generation, FEN/SAN/PGN handling, a simple evaluation, and a depth-limited search. It is the closest CL comparison point for Monsoon's core. Both libraries were loaded into the same SBCL image on this machine and measured with the same protocol as the depth-6 checks: fresh position/game per run, full GC before each, wall-clock time. Queen's `perft` also accumulates capture/check/castle/promotion statistics at the leaves, but those are cheap flag tests.

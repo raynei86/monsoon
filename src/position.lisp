@@ -28,7 +28,7 @@
   (ep-square    nil   :type (or null square))
   (halfmove-clock 0   :type (unsigned-byte 7))
   (fullmove-number 1   :type fixnum)
-  ;; Reserved for Zobrist hashing (not implemented yet).
+  ;; Zobrist hash, maintained incrementally; equals compute-position-hash.
   (hash         0   :type hash-key))
 
 (defun occupied-p (position square)

@@ -248,13 +248,17 @@ installed Lisps are now 2.6.x), or different machine state. Consequences:
 - The optimization plan's phase targets (+10-25% etc.) were sized against
   the old baseline; re-measure before choosing what to do first.
 
-### 11. No Zobrist hash, no transposition table
+### 11. Zobrist hashing landed; the transposition consumer did not
 
-`pos-hash` is initialized to 0 and never maintained (position.lisp:31-32).
-perft re-counts transpositions and any future search cannot cache. The
-developer guide already names the integration point (`place-piece!` /
-`remove-piece!`); this is the largest structural gap after the leaf work, but
-it is new state rather than a fix to existing code.
+`pos-hash` is maintained incrementally on every mutation (seeded key table in
+`src/hash.lisp`; `place-piece!`/`remove-piece!` XOR piece keys, `do-move!` adds
+the side, castling, and ep keys). The paired A/B against the pre-hashing
+parent measured the maintenance cost as noise-to-positive: perft-4 min
+23.0→20.0 / 18.0→16.0 ms across two order-swapped pairs and depth-6
+11.695→10.651 s, with allocation byte-identical on both sides (294,864 B at
+depth 4, 166,845,776 B at depth 6, 1.4-1.5 B/node). Nothing reads the hash
+yet, so perft still re-counts transpositions; a transposition table or
+repetition detector is the remaining consumer work.
 
 ### 12. The UCI loop is synchronous
 
