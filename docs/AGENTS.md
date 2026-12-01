@@ -42,7 +42,7 @@ With the project linked into a quicklisp/Roswell source location (see `README.or
 (asdf:test-system :monsoon)
 ```
 
-or in one go from a shell: `ros run -e '(asdf:test-system :monsoon)'`.
+or in one go from a shell: `qlot exec ros run -e '(asdf:test-system :monsoon)'`.
 
 This loads `monsoon/tests` (which depends on `monsoon` and `rove`) and calls `(rove:run c)` via the `:perform` clause. All tests live in `tests/`: `main.lisp` covers the board library and `uci.lisp` the UCI protocol gates. There is no separate test runner script; the ASDF hook is the only supported entry point.
 

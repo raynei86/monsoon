@@ -10,6 +10,7 @@ with [[https://github.com/niklasf/python-chess][python chess]], and almost on pa
 
 Dependencies:
 - ~serapeum~
+- ~bordeaux-threads~
 - ~rove~ (for tests)
 
 You can clone this repo to your ~local-projects/~ directory for quicklisp to discover it:
